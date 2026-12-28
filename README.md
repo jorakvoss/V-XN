@@ -77,10 +77,17 @@ Do **not** overwrite your working production **VEX 3.0** (`~/V-XN-3.0`) or legac
    vex3/.venv/bin/pip install -r vex3/requirements.txt
    ```
 5. **Run the complete regression suite locally before touching services:**
-   ```bash
-   cd ~/V-XN-3.1
-   python3 -m unittest discover -s tests -v
-   ```
+   - **Using system Python (recommended on Pi 5 with `python3-pil`, `python3-serial`, and `fonts-dejavu-core` installed via `apt`):**
+     ```bash
+     cd ~/V-XN-3.1
+     python3 -m unittest discover -s tests -v
+     ```
+   - **Or running inside `vex3/.venv` (isolated venv without `--system-site-packages`):** install [`requirements-test.txt`](requirements-test.txt) (adds `Pillow` and `pyserial` alongside `Flask` so Vex Core tests can run inside the venv):
+     ```bash
+     cd ~/V-XN-3.1
+     vex3/.venv/bin/pip install -r requirements-test.txt
+     vex3/.venv/bin/python -m unittest discover -s tests -v
+     ```
 6. **Optional non-disruptive stage test (while VEX 3.0 stays live):**
    - Start `vex3/app.py` in isolated `simulated` mode on an alternate port (never touches `/run/vex`, hardware, or speech):
      ```bash
@@ -358,9 +365,10 @@ V-XN/
 │   ├── personality_bridge.py                 # Read-only bridge over messages_m0_4.json + chirps
 │   ├── state_bus.py                          # Atomic tmpfs state bus, replay-protected command queue & acks
 │   ├── vocalizer.py                          # Independent restricted async speech adapter (ha_webhook preferred)
-│   ├── requirements.txt                      # Isolated Flask dependency
+│   ├── requirements.txt                      # Isolated Flask runtime dependency for vex-console.service
 │   ├── templates/ & static/                  # Dark sci-fi HUD (1920x1080, mobile & 480x320)
 │   └── deploy/                               # systemd units, tmpfiles.d, kiosk launcher & HA vocalizer templates
+├── requirements-test.txt                     # Complete test dependency set (Flask, Pillow, pyserial) for isolated venv testing
 └── tests/                                    # Complete VEX 3.0 + Patch 01 + VEX 3.1 Phase 1–5 test suite
 ```
 

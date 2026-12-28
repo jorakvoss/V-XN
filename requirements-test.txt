@@ -1,0 +1,7 @@
+# Complete dependency set for running the full VEX 3.1 regression test suite
+# inside an isolated virtual environment (e.g., vex3/.venv without --system-site-packages).
+# Production vex-console.service only requires vex3/requirements.txt; vex-core.service uses
+# system python3-pil and python3-serial packages on Debian 13.
+-r vex3/requirements.txt
+Pillow>=10.0.0
+pyserial>=3.5

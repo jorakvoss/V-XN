@@ -6,6 +6,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -27,6 +28,149 @@ from vex3.engine import VexConsoleEngine  # noqa: E402
 from vex3.ha_reader import HomeAssistantReader  # noqa: E402
 from vex3.state_bus import MAX_EVENTS, StateBus  # noqa: E402
 from vex3.vocalizer import MAX_HISTORY_RECORDS, RestrictedVocalizer, VocalizerConfig  # noqa: E402
+
+
+_EXCLUDED_DIR_NAMES = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "env",
+        "ENV",
+        "site-packages",
+        "dist-packages",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        "node_modules",
+    }
+)
+
+_GLOBAL_FORBIDDEN_PATTERNS = (
+    re.compile(r"echo_dot_\d+_[a-f0-9]{4,}", re.IGNORECASE),
+    re.compile(r"assist_satellite\.echo_dot_[a-z0-9_]+", re.IGNORECASE),
+    re.compile(r"eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}"),  # JWT / HA Long-Lived Token
+)
+
+# Synthetic RFC1918 IPs may appear in auth unit-test fixtures (testing LAN 403 rejection),
+# but must NEVER appear in production code, deployment templates, or documentation.
+_NON_TEST_IP_PATTERNS = (
+    re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b"),
+    re.compile(r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"),
+    re.compile(r"\b172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}\b"),
+)
+
+_FORBIDDEN_FILENAMES = frozenset(
+    {
+        "status.json",
+        "awareness_state.json",
+        "vocalizer.json",
+        "ha_token",
+        "ha_vocalizer_secret",
+        "ha_vocalizer_token",
+        "command_token",
+    }
+)
+
+_FORBIDDEN_DB_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3"})
+
+
+def _git_tracked_or_staged_files(root: Path) -> set[Path]:
+    """Return every file tracked or staged in Git under `root` (regardless of directory name)."""
+    if not (root / ".git").exists():
+        return set()
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"],
+            capture_output=True,
+            check=False,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if proc.returncode != 0:
+        return set()
+    tracked: set[Path] = set()
+    for entry in proc.stdout.split(b"\x00"):
+        if not entry:
+            continue
+        p = root / entry.decode("utf-8", errors="surrogateescape")
+        if p.is_file():
+            tracked.add(p)
+    return tracked
+
+
+def _iter_repo_source_files(root: Path) -> list[Path]:
+    """Walk repo files excluding untracked caches/virtualenvs, while ALWAYS including git-tracked/staged files."""
+    seen: set[Path] = set()
+    results: list[Path] = []
+
+    # 1. Always audit every explicitly tracked or staged file, regardless of its directory name.
+    for tracked_path in sorted(_git_tracked_or_staged_files(root)):
+        resolved = tracked_path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            results.append(tracked_path)
+
+    # 2. Also audit untracked workspace files outside VCS metadata, caches, virtualenvs, and site-packages.
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        pruned: list[str] = []
+        for d in dirnames:
+            if d in _EXCLUDED_DIR_NAMES:
+                continue
+            if (current / d / "pyvenv.cfg").is_file():
+                continue
+            pruned.append(d)
+        dirnames[:] = pruned
+        for fname in filenames:
+            p = current / fname
+            resolved = p.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                results.append(p)
+    return results
+
+
+def audit_repository_security(
+    root: Path,
+    *,
+    skip_files: set[Path] | None = None,
+) -> list[str]:
+    """Audit all intended repository source/config/deploy files for leaks and runtime artifacts."""
+    resolved_skips = {p.resolve() for p in (skip_files or set())}
+    violations: list[str] = []
+
+    for path in _iter_repo_source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if path.name in _FORBIDDEN_FILENAMES:
+            violations.append(f"Forbidden runtime/secret file found in repo: {rel}")
+            continue
+        if path.suffix.lower() in _FORBIDDEN_DB_SUFFIXES:
+            violations.append(f"Unexpected persistent database file found in repo: {rel}")
+            continue
+        if path.resolve() in resolved_skips:
+            continue
+        try:
+            content = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+
+        patterns = list(_GLOBAL_FORBIDDEN_PATTERNS)
+        # Enforce zero RFC1918 LAN IPs across all VEX 3.x code, deploy templates, vex2.py, and README
+        # (leaving legacy untouched vex2/ha_monitor/monitor.py and synthetic auth test fixtures alone)
+        if rel.startswith("vex3/") or rel in ("README.md", "vex2/vex2.py"):
+            patterns.extend(_NON_TEST_IP_PATTERNS)
+        for pat in patterns:
+            match = pat.search(content)
+            if match is not None:
+                violations.append(
+                    f"Sensitive pattern {pat.pattern!r} matched in {rel}: {match.group(0)}"
+                )
+
+    return violations
 
 
 class _MockWebhookRecorder:
@@ -330,9 +474,7 @@ class TestVex31Phase5ReleaseReadiness(unittest.TestCase):
 
         # Snapshot existing repo files before running 45 conversational turns
         repo_files_before = {
-            str(p.relative_to(REPO_ROOT))
-            for p in REPO_ROOT.rglob("*")
-            if p.is_file() and ".git" not in p.parts and "__pycache__" not in p.parts
+            p.relative_to(REPO_ROOT).as_posix() for p in _iter_repo_source_files(REPO_ROOT)
         }
 
         try:
@@ -350,9 +492,7 @@ class TestVex31Phase5ReleaseReadiness(unittest.TestCase):
 
         # Verify ZERO new files (no DB, no transcript file, no log file) created inside repo
         repo_files_after = {
-            str(p.relative_to(REPO_ROOT))
-            for p in REPO_ROOT.rglob("*")
-            if p.is_file() and ".git" not in p.parts and "__pycache__" not in p.parts
+            p.relative_to(REPO_ROOT).as_posix() for p in _iter_repo_source_files(REPO_ROOT)
         }
         self.assertEqual(repo_files_before, repo_files_after)
 
@@ -372,10 +512,16 @@ class TestVex31Phase5ReleaseReadiness(unittest.TestCase):
         self.assertIn("Never run more than one vex-core instance", core_svc)
         self.assertIn("VEX_VOCALIZER_CONFIG", console_svc)
 
+        req_test = (REPO_ROOT / "requirements-test.txt").read_text(encoding="utf-8")
+        self.assertIn("-r vex3/requirements.txt", req_test)
+        self.assertIn("Pillow", req_test)
+        self.assertIn("pyserial", req_test)
+
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         for required_topic in (
             "V-XN-3.1",
             "V-XN-3.0",
+            "requirements-test.txt",
             "stored_traces: 0",
             "chmod 600",
             "ha_webhook",
@@ -387,63 +533,74 @@ class TestVex31Phase5ReleaseReadiness(unittest.TestCase):
             self.assertIn(required_topic, readme, f"README missing required section/topic: {required_topic}")
 
     def test_repository_security_and_artifact_hygiene_audit(self) -> None:
-        global_forbidden_patterns = [
-            re.compile(r"echo_dot_\d+_[a-f0-9]{4,}", re.IGNORECASE),
-            re.compile(r"assist_satellite\.echo_dot_[a-z0-9_]+", re.IGNORECASE),
-            re.compile(r"eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}"),  # JWT / HA Long-Lived Token
-        ]
-        # Synthetic RFC1918 IPs may appear in auth unit-test fixtures (testing LAN 403 rejection),
-        # but must NEVER appear in production code, deployment templates, or documentation.
-        non_test_ip_patterns = [
-            re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b"),
-            re.compile(r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"),
-            re.compile(r"\b172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}\b"),
-        ]
-        forbidden_filenames = {
-            "status.json",
-            "awareness_state.json",
-            "vocalizer.json",
-            "ha_token",
-            "ha_vocalizer_secret",
-            "ha_vocalizer_token",
-            "command_token",
-        }
+        violations = audit_repository_security(REPO_ROOT, skip_files={Path(__file__)})
+        self.assertEqual(violations, [], "\n".join(violations))
 
-        for path in REPO_ROOT.rglob("*"):
-            if not path.is_file():
-                continue
-            if ".git" in path.parts or "__pycache__" in path.parts:
-                continue
-            rel = str(path.relative_to(REPO_ROOT))
-            self.assertNotIn(
-                path.name,
-                forbidden_filenames,
-                f"Forbidden runtime/secret file found in repo: {rel}",
-            )
-            self.assertNotIn(
-                path.suffix.lower(),
-                {".db", ".sqlite", ".sqlite3"},
-                f"Unexpected persistent database file found in repo: {rel}",
-            )
-            # Skip binary files if any
-            try:
-                content = path.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                continue
-            # Exclude this test file's own regex pattern definitions from pattern matching
-            if path.resolve() == Path(__file__).resolve():
-                continue
-            patterns = list(global_forbidden_patterns)
-            # Enforce zero RFC1918 LAN IPs across all VEX 3.x code, deploy templates, vex2.py, and README
-            # (leaving legacy untouched vex2/ha_monitor/monitor.py and synthetic auth test fixtures alone)
-            if rel.startswith("vex3/") or rel in ("README.md", "vex2/vex2.py"):
-                patterns.extend(non_test_ip_patterns)
-            for pat in patterns:
-                match = pat.search(content)
-                self.assertIsNone(
-                    match,
-                    f"Sensitive pattern {pat.pattern!r} matched in {rel}: {match.group(0) if match else ''}",
-                )
+    def test_security_audit_excludes_venvs_but_catches_real_leaks(self) -> None:
+        fake_repo = self.tmp_path / "fake_repo"
+        fake_repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(fake_repo), "init", "-q"], check=True)
+
+        # 1. Untracked third-party dependencies inside virtualenvs (exact Pi 5 werkzeug false positive + custom venv)
+        werkzeug_serving = (
+            fake_repo / "vex3" / ".venv" / "lib" / "python3.13" / "site-packages" / "werkzeug" / "serving.py"
+        )
+        werkzeug_serving.parent.mkdir(parents=True, exist_ok=True)
+        (fake_repo / "vex3" / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+        werkzeug_serving.write_text('s.connect(("10.253.155.219", 58162))\n', encoding="utf-8")
+
+        custom_venv_pkg = fake_repo / "custom_env" / "lib" / "python3.13" / "site-packages" / "demo.py"
+        custom_venv_pkg.parent.mkdir(parents=True, exist_ok=True)
+        (fake_repo / "custom_env" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+        custom_venv_pkg.write_text('LOCAL_TEST_IP = "10.0.0.42"\n', encoding="utf-8")
+
+        # Clean intended source file
+        (fake_repo / "vex3" / "engine.py").write_text("# clean module\n", encoding="utf-8")
+
+        self.assertEqual(
+            audit_repository_security(fake_repo),
+            [],
+            "Untracked third-party packages inside virtualenvs must not trigger false positives",
+        )
+
+        # 2. Explicitly staged/tracked files MUST ALWAYS be audited, even inside a .venv directory!
+        leaked_in_venv = fake_repo / "vex3" / ".venv" / "leaked_secret.py"
+        leaked_in_venv.write_text('HA_HOST = "10.253.155.219"\n', encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(fake_repo), "add", "-f", "vex3/.venv/leaked_secret.py"],
+            check=True,
+        )
+        staged_venv_violations = audit_repository_security(fake_repo)
+        self.assertTrue(
+            any("vex3/.venv/leaked_secret.py" in v for v in staged_venv_violations),
+            f"Staged file inside .venv must still be audited, got: {staged_venv_violations}",
+        )
+        # Remove staged leak before testing standard source-file leak checks
+        subprocess.run(
+            ["git", "-C", str(fake_repo), "rm", "-q", "-f", "vex3/.venv/leaked_secret.py"],
+            check=True,
+        )
+
+        # 3. Real leaks in intended source/deploy files MUST still be caught without weakening detection
+        (fake_repo / "vex3" / "engine.py").write_text('HA_HOST = "10.253.155.219"\n', encoding="utf-8")
+        deploy_dir = fake_repo / "vex3" / "deploy"
+        deploy_dir.mkdir(parents=True, exist_ok=True)
+        (deploy_dir / "ha_vocalizer_automation.example.yaml").write_text(
+            "entity_id: assist_satellite.echo_dot_2_abcdef\n", encoding="utf-8"
+        )
+        fake_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig"
+        (fake_repo / "vex3" / "vocalizer.py").write_text(f'TOKEN = "{fake_jwt}"\n', encoding="utf-8")
+        (fake_repo / "vex3" / "vocalizer.json").write_text('{"enabled": true}\n', encoding="utf-8")
+        (fake_repo / "vex3" / "transcript.sqlite3").write_bytes(b"sqlite")
+
+        violations = audit_repository_security(fake_repo)
+        joined = "\n".join(violations)
+        self.assertGreaterEqual(len(violations), 5, f"Expected >=5 security violations, got:\n{joined}")
+        self.assertIn("vex3/engine.py", joined)
+        self.assertIn("ha_vocalizer_automation.example.yaml", joined)
+        self.assertIn("vex3/vocalizer.py", joined)
+        self.assertIn("vex3/vocalizer.json", joined)
+        self.assertIn("vex3/transcript.sqlite3", joined)
 
 
 if __name__ == "__main__":
