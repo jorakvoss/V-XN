@@ -1,4 +1,4 @@
-# VEX 3.0 Web Diagnostics Console — Localhost-Only Flask Telemetry HUD
+# VEX 3.1 Web Diagnostics Console — Localhost-Only Flask HUD, Conversation & Vocalizer
 # Target: Raspberry Pi 5 (4GB RAM), Debian 13 (Trixie)
 #
 # Hardware isolation:
@@ -6,11 +6,13 @@
 #     ADS7846 touch, or /dev/fb1 SPI framebuffer.
 #   - Joins `video` group only for optional read-only `vcgencmd get_throttled`.
 #   - Binds to 127.0.0.1 (localhost-only) by default.
+#   - Reads optional vocalizer config from ~/.config/vex/vocalizer.json (chmod 600);
+#     stays safely in text-only mode if unconfigured or disabled.
 #
 # Install to /etc/systemd/system/vex-console.service and replace `pi` / paths as needed.
 
 [Unit]
-Description=VEX 3.0 Astromech Diagnostics Console (Flask Web UI)
+Description=VEX 3.1 Astromech Diagnostics Console (Flask Web UI & Vocalizer)
 After=network.target vex-core.service
 Wants=vex-core.service
 
@@ -19,7 +21,7 @@ Type=simple
 User=pi
 Group=pi
 SupplementaryGroups=video
-WorkingDirectory=/home/pi/V-XN-3.0
+WorkingDirectory=/home/pi/V-XN-3.1
 Environment="PYTHONUNBUFFERED=1"
 Environment="VEX_HOST=127.0.0.1"
 Environment="VEX_PORT=5000"
@@ -27,11 +29,17 @@ Environment="VEX_MODE=live"
 Environment="VEX_ENABLE_HA=true"
 Environment="VEX_STATE_DIR=/run/vex"
 Environment="VEX_DEBUG=false"
+# Optional: point read-only HA snapshot paths at existing VEX 3.0 / 2.0 monitor files:
+# Environment="VEX_HA_STATUS_FILE=/home/pi/V-XN-3.0/vex2/ha_monitor/status.json"
+# Environment="VEX_HA_MEMORY_FILE=/home/pi/V-XN-3.0/vex2/ha_monitor/awareness_state.json"
+# Optional: override local vocalizer config path or force speech off globally:
+# Environment="VEX_VOCALIZER_CONFIG=/home/pi/.config/vex/vocalizer.json"
+# Environment="VEX_ENABLE_SPEECH=false"
 RuntimeDirectory=vex
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 UMask=0027
-ExecStart=/home/pi/V-XN-3.0/vex3/.venv/bin/python /home/pi/V-XN-3.0/vex3/app.py --host ${VEX_HOST} --port ${VEX_PORT} --mode ${VEX_MODE} --state-dir ${VEX_STATE_DIR}
+ExecStart=/home/pi/V-XN-3.1/vex3/.venv/bin/python /home/pi/V-XN-3.1/vex3/app.py --host ${VEX_HOST} --port ${VEX_PORT} --mode ${VEX_MODE} --state-dir ${VEX_STATE_DIR}
 Restart=on-failure
 RestartSec=3
 StartLimitBurst=5

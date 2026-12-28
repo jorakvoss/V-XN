@@ -20,11 +20,16 @@
     latest: null,
     lastMessageKey: null,
     renderedEventIds: [],
+    renderedConvFingerprint: "",
     renderedCoreCount: 0,
     autoScroll: true,
     sweepPhase: 0,
     isFetching: false,
+    isAsking: false,
+    speakEnabled: false,
+    speakUserTouched: false,
     pendingAckTimer: null,
+    pendingSpeechTimer: null,
   };
 
   const dom = {
@@ -159,6 +164,17 @@
     sarcasmSegments: document.getElementById("sarcasm-segments"),
     btnSarcasmDown: document.getElementById("btn-sarcasm-down"),
     btnSarcasmUp: document.getElementById("btn-sarcasm-up"),
+
+    // Conversation & Vocalizer (VEX 3.1)
+    convVocalizerPill: document.getElementById("conv-vocalizer-pill"),
+    convTurnCount: document.getElementById("conv-turn-count"),
+    convHistory: document.getElementById("conv-history"),
+    convProgressLed: document.getElementById("conv-progress-led"),
+    convProgressText: document.getElementById("conv-progress-text"),
+    convForm: document.getElementById("conv-form"),
+    convInput: document.getElementById("conv-input"),
+    btnConvSpeak: document.getElementById("btn-conv-speak"),
+    btnConvSend: document.getElementById("btn-conv-send"),
 
     // Event log
     eventLog: document.getElementById("event-log"),
@@ -739,11 +755,273 @@
       dom.statusMsg.classList.add("msg-flash");
     }
 
+    // Conversation & Vocalizer status (VEX 3.1)
+    renderVocalizerStatus(data.vocalizer, sleep, isLive);
+    renderConversation(data.conversation);
+
     // Scrolling System Event Log
     renderEvents(data.events);
 
     // Update oscilloscope immediately on new telemetry
     drawTelemetryScope();
+  }
+
+  /* ---------- VEX 3.1 Conversation & Honest Speech Status Rendering ---------- */
+  function setConvProgress(ledColor, text, pulse = false) {
+    if (!dom.convProgressLed || !dom.convProgressText) return;
+    setLed(dom.convProgressLed, ledColor, pulse);
+    dom.convProgressText.textContent = text;
+    dom.convProgressText.title = text;
+  }
+
+  function formatSpeechBadge(speech) {
+    if (!speech || typeof speech !== "object") {
+      return { label: "SPEECH: N/A", variant: "muted", title: "No speech request metadata" };
+    }
+    const st = String(speech.status || "DISABLED").toUpperCase();
+    const detail = speech.detail || "";
+    switch (st) {
+      case "ACCEPTED_BY_HA":
+        return {
+          label: "HA ACCEPTED",
+          variant: "ok",
+          title: detail || "Accepted by Home Assistant; playback completion not independently verified",
+        };
+      case "QUEUED":
+        return { label: "SPEECH QUEUED", variant: "info", title: detail || "Queued for Home Assistant vocalizer" };
+      case "DISPATCHING":
+        return { label: "SENDING...", variant: "info", title: detail || "Sending request to Home Assistant" };
+      case "TIMEOUT_AMBIGUOUS":
+        return {
+          label: "TIMEOUT (NO RETRY)",
+          variant: "warn",
+          title: detail || "Request timed out; not retried to prevent duplicate speech",
+        };
+      case "SUPPRESSED_OVERNIGHT":
+        return { label: "NIGHT MUTE", variant: "muted", title: detail || "Muted during overnight standby" };
+      case "USER_MUTED":
+        return { label: "MUTED", variant: "muted", title: detail || "Operator SPEAK toggle off" };
+      case "SKIPPED_SIMULATION":
+        return { label: "SIM MUTED", variant: "warn", title: detail || "Speech disabled in simulation mode" };
+      case "DISABLED":
+        return { label: "SPEECH OFF", variant: "muted", title: detail || "Vocalizer disabled or unconfigured" };
+      case "UNAVAILABLE":
+        return { label: "SPEECH OFFLINE", variant: "err", title: detail || "Vocalizer endpoint unavailable" };
+      case "RATE_LIMITED":
+        return { label: "RATE LIMITED", variant: "warn", title: detail || "Vocalizer cooldown or rate limit active" };
+      case "DUPLICATE_SUPPRESSED":
+        return { label: "DEDUPED", variant: "warn", title: detail || "Duplicate speech request suppressed" };
+      case "EXPIRED":
+        return { label: "EXPIRED", variant: "warn", title: detail || "Speech request expired before dispatch" };
+      case "QUEUE_FULL":
+        return { label: "QUEUE FULL", variant: "warn", title: detail || "Vocalizer queue full" };
+      case "VOICE_PIPELINE_HANDLES_TTS":
+        return { label: "VOICE PIPELINE", variant: "info", title: detail || "Voice pipeline speaks directly" };
+      default:
+        return { label: st, variant: "muted", title: detail };
+    }
+  }
+
+  function formatFaceplateBadge(fpAck) {
+    if (!fpAck || typeof fpAck !== "object") {
+      return { label: "FP: N/A", variant: "muted", title: "No faceplate status" };
+    }
+    const st = String(fpAck.status || "UNKNOWN").toUpperCase();
+    const detail = fpAck.detail || "";
+    switch (st) {
+      case "EXECUTED":
+        return { label: "FP: SYNCED", variant: "ok", title: detail || "Displayed on native SPI faceplate" };
+      case "DEFERRED_OVERNIGHT":
+        return { label: "FP: NIGHT DARK", variant: "muted", title: detail || "Faceplate kept dark overnight" };
+      case "QUEUED":
+        return { label: "FP: QUEUED", variant: "info", title: detail || "Queued for native SPI faceplate" };
+      case "SIMULATED":
+        return { label: "FP: SIM", variant: "warn", title: detail || "Simulation mode does not update hardware faceplate" };
+      case "CORE_OFFLINE":
+        return { label: "FP: CORE OFFLINE", variant: "err", title: detail || "Vex Core offline; web console reply only" };
+      case "CORE_STALE":
+        return { label: "FP: CORE STALE", variant: "warn", title: detail || "Vex Core stale; web console reply only" };
+      case "STATE_BUS_UNAVAILABLE":
+        return { label: "FP: BUS OFFLINE", variant: "err", title: detail || "State bus unavailable; web console reply only" };
+      default:
+        return { label: `FP: ${st}`, variant: "muted", title: detail };
+    }
+  }
+
+  function syncSpeakButtonVisual(vocalizerEnabled) {
+    if (!dom.btnConvSpeak) return;
+    const effectiveOn = Boolean(vocalizerEnabled && state.speakEnabled);
+    dom.btnConvSpeak.disabled = !vocalizerEnabled;
+    dom.btnConvSpeak.setAttribute("aria-pressed", effectiveOn ? "true" : "false");
+    dom.btnConvSpeak.classList.toggle("is-speak-on", effectiveOn);
+    dom.btnConvSpeak.classList.toggle("is-speak-off", !effectiveOn);
+    dom.btnConvSpeak.textContent = !vocalizerEnabled
+      ? "SPEAK N/A"
+      : (effectiveOn ? "SPEAK: ON" : "SPEAK: OFF");
+    dom.btnConvSpeak.title = !vocalizerEnabled
+      ? "Vocalizer is disabled or not configured on this host"
+      : (effectiveOn
+        ? "Intentional replies will be sent to the restricted Home Assistant vocalizer"
+        : "Speech output muted by operator");
+  }
+
+  function renderVocalizerStatus(vocalizer, sleep, isLive) {
+    const voc = vocalizer || { enabled: false, default_speak_on: false, state: "DISABLED" };
+    if (!state.speakUserTouched) {
+      state.speakEnabled = Boolean(voc.default_speak_on);
+    }
+    syncSpeakButtonVisual(Boolean(voc.enabled));
+
+    const vState = String(voc.state || "DISABLED").toUpperCase();
+    const isOvernight = String(sleep?.state || "").toUpperCase() === "OVERNIGHT_STANDBY";
+
+    if (!voc.enabled || vState === "DISABLED") {
+      setDataBadge(dom.convVocalizerPill, "DISABLED", "SPEECH: DISABLED");
+      dom.convVocalizerPill.title = voc.last_error || "Vocalizer disabled or unconfigured";
+    } else if (!isLive || vState === "SIMULATED_MUTED") {
+      setDataBadge(dom.convVocalizerPill, "SIMULATED", "SPEECH: SIM");
+      dom.convVocalizerPill.title = "Speech playback is muted in Simulation Mode";
+    } else if (isOvernight || vState === "OVERNIGHT_MUTED") {
+      setDataBadge(dom.convVocalizerPill, "DISABLED", "SPEECH: NIGHT MUTE");
+      dom.convVocalizerPill.title = "Echo Dot muted during overnight standby (not queued for later)";
+    } else if (!state.speakEnabled) {
+      setDataBadge(dom.convVocalizerPill, "DISABLED", "SPEECH: MUTED");
+      dom.convVocalizerPill.title = "Operator SPEAK toggle is OFF";
+    } else if (vState === "UNAVAILABLE") {
+      setDataBadge(dom.convVocalizerPill, "UNAVAILABLE", "SPEECH: OFFLINE");
+      dom.convVocalizerPill.title = voc.last_error || "Home Assistant vocalizer endpoint unreachable";
+    } else if (vState === "TIMEOUT_AMBIGUOUS") {
+      setDataBadge(dom.convVocalizerPill, "STALE", "SPEECH: TIMEOUT");
+      dom.convVocalizerPill.title = voc.last_error || "Last speech request timed out (not retried)";
+    } else {
+      setDataBadge(dom.convVocalizerPill, "LIVE", "SPEECH: READY");
+      dom.convVocalizerPill.title = `Restricted ${voc.transport || "ha_webhook"} vocalizer ready`;
+    }
+
+    if (!state.isAsking && !state.pendingSpeechTimer) {
+      if (!voc.enabled) {
+        setConvProgress("off", "TEXT READY — Vocalizer disabled (text-only mode)");
+      } else if (!isLive) {
+        setConvProgress("amber", "SIM CHAT — Local replies active; hardware & speech muted");
+      } else if (isOvernight) {
+        setConvProgress("off", "NIGHT STANDBY — Silent console replies; faceplate dark & speaker muted");
+      } else if (!state.speakEnabled) {
+        setConvProgress("off", "TEXT READY — Operator SPEAK toggle muted");
+      } else if (vState === "UNAVAILABLE") {
+        setConvProgress("red", `TEXT READY — Vocalizer unreachable (${voc.last_error || "offline"})`);
+      } else if (vState === "TIMEOUT_AMBIGUOUS") {
+        setConvProgress("amber", "TEXT READY — Last speech timed out (no auto-retry)");
+      } else {
+        setConvProgress("green", "READY — Ask Vex (RAM-only transcript, max 10 turns)");
+      }
+    }
+  }
+
+  function renderConversation(conv) {
+    if (!dom.convHistory || !conv || typeof conv !== "object") return;
+    const turns = Array.isArray(conv.recent_turns) ? conv.recent_turns : [];
+    const maxTurns = conv.max_turns || 10;
+    if (dom.convTurnCount) {
+      dom.convTurnCount.textContent = `${turns.length}/${maxTurns}`;
+    }
+
+    const fpParts = turns.map((t) => {
+      const fpSt = t.faceplate_ack ? t.faceplate_ack.status : "";
+      const spSt = t.speech ? t.speech.status : "";
+      return `${t.turn_id}|${fpSt}|${spSt}|${t.core_synced ? 1 : 0}`;
+    });
+    const nextFingerprint = fpParts.join(";");
+    if (nextFingerprint === state.renderedConvFingerprint) return;
+    state.renderedConvFingerprint = nextFingerprint;
+
+    if (turns.length === 0) {
+      dom.convHistory.innerHTML = "";
+      const empty = document.createElement("div");
+      empty.className = "conv-empty";
+      empty.textContent = "Ask Vex about CPU, temp, Pi-hole, house climate, lights, motion, or just spar.";
+      dom.convHistory.appendChild(empty);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    turns.forEach((turn) => {
+      const card = document.createElement("div");
+      card.className = "conv-turn";
+      card.dataset.turnId = turn.turn_id || "";
+
+      // Operator Question row
+      const qRow = document.createElement("div");
+      qRow.className = "conv-q-row";
+      const qRole = document.createElement("span");
+      qRole.className = "conv-role conv-role-you";
+      qRole.textContent = "YOU";
+      const qText = document.createElement("span");
+      qText.className = "conv-q-text";
+      qText.textContent = turn.question || "";
+      qRow.append(qRole, qText);
+
+      // Vex Reply row
+      const aRow = document.createElement("div");
+      aRow.className = "conv-a-row";
+      const aRole = document.createElement("span");
+      aRole.className = "conv-role conv-role-vex";
+      aRole.textContent = "VEX";
+      const aBody = document.createElement("div");
+      aBody.className = "conv-a-body";
+
+      const aTags = document.createElement("div");
+      aTags.className = "conv-a-tags";
+      if (turn.chirp) {
+        const chirpEl = document.createElement("span");
+        chirpEl.className = "conv-chirp";
+        chirpEl.textContent = turn.chirp;
+        aTags.appendChild(chirpEl);
+      }
+      if (turn.expression) {
+        const exprEl = document.createElement("span");
+        exprEl.className = "conv-expr";
+        exprEl.textContent = turn.expression;
+        aTags.appendChild(exprEl);
+      }
+
+      const aText = document.createElement("span");
+      aText.className = "conv-a-text";
+      aText.textContent = turn.display_text || "";
+      aBody.append(aTags, aText);
+      aRow.append(aRole, aBody);
+
+      // Metadata & Honest Delivery Badges row
+      const metaRow = document.createElement("div");
+      metaRow.className = "conv-meta-row";
+      const leftMeta = document.createElement("span");
+      leftMeta.textContent = `${turn.timestamp || "--:--:--"} · #${turn.seq || "?"}`;
+      leftMeta.title = `Turn ID: ${turn.turn_id || "unknown"}`;
+
+      const badges = document.createElement("div");
+      badges.className = "conv-badges";
+
+      const fpInfo = formatFaceplateBadge(turn.faceplate_ack);
+      const fpEl = document.createElement("span");
+      fpEl.className = `conv-badge conv-badge-${fpInfo.variant}`;
+      fpEl.textContent = fpInfo.label;
+      fpEl.title = fpInfo.title;
+      badges.appendChild(fpEl);
+
+      const spInfo = formatSpeechBadge(turn.speech);
+      const spEl = document.createElement("span");
+      spEl.className = `conv-badge conv-badge-${spInfo.variant}`;
+      spEl.textContent = spInfo.label;
+      spEl.title = spInfo.title;
+      badges.appendChild(spEl);
+
+      metaRow.append(leftMeta, badges);
+      card.append(qRow, aRow, metaRow);
+      frag.appendChild(card);
+    });
+
+    dom.convHistory.innerHTML = "";
+    dom.convHistory.appendChild(frag);
+    dom.convHistory.scrollTop = dom.convHistory.scrollHeight;
   }
 
   function getEventId(evt) {
@@ -1073,8 +1351,121 @@
     }
   }
 
+  function pollSpeechRequest(requestId, attemptsLeft = 16) {
+    if (state.pendingSpeechTimer) {
+      window.clearTimeout(state.pendingSpeechTimer);
+      state.pendingSpeechTimer = null;
+    }
+    if (!requestId || attemptsLeft <= 0) {
+      fetchTelemetry();
+      return;
+    }
+
+    state.pendingSpeechTimer = window.setTimeout(async () => {
+      state.pendingSpeechTimer = null;
+      try {
+        const res = await fetch(`/api/vocalizer/requests/${encodeURIComponent(requestId)}`, {
+          cache: "no-store",
+        });
+        if (res.ok) {
+          const rec = await res.json();
+          const st = String(rec.status || "").toUpperCase();
+          if (st !== "QUEUED" && st !== "DISPATCHING") {
+            const info = formatSpeechBadge(rec);
+            const led = info.variant === "ok" ? "green" : (info.variant === "err" ? "red" : "amber");
+            setConvProgress(led, `SPEECH: ${info.label} — ${info.title}`);
+            fetchTelemetry();
+            return;
+          }
+        }
+      } catch (_err) {
+        // Bounded retry until timeout
+      }
+      pollSpeechRequest(requestId, attemptsLeft - 1);
+    }, 350);
+  }
+
+  async function submitQuestion() {
+    if (!dom.convInput || state.isAsking) return;
+    const raw = dom.convInput.value.trim();
+    if (!raw) {
+      setConvProgress("amber", "Enter a question for Vex first");
+      return;
+    }
+
+    const vocEnabled = Boolean(state.latest?.vocalizer?.enabled);
+    const speakRequested = Boolean(vocEnabled && state.speakEnabled);
+
+    state.isAsking = true;
+    dom.btnConvSend.disabled = true;
+    setConvProgress("amber", "ASKING VEX...", true);
+
+    try {
+      const res = await fetch("/api/conversation/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          question: raw,
+          speak: speakRequested,
+          source: "console_text",
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok) {
+        setConvProgress("red", data.error || `Request rejected (HTTP ${res.status})`);
+        return;
+      }
+
+      dom.convInput.value = "";
+      if (data.snapshot && data.snapshot.system) {
+        render(data.snapshot);
+      }
+
+      const fpAck = data.faceplate_ack || {};
+      if (fpAck.status === "QUEUED" && fpAck.command_id) {
+        pollPendingAck(fpAck.command_id);
+      }
+
+      const speech = data.speech || {};
+      const spInfo = formatSpeechBadge(speech);
+      if ((speech.status === "QUEUED" || speech.status === "DISPATCHING") && speech.request_id) {
+        setConvProgress("amber", `REPLY READY — Speech ${spInfo.label.toLowerCase()}...`, true);
+        pollSpeechRequest(speech.request_id);
+      } else {
+        const led = spInfo.variant === "ok" ? "green" : (spInfo.variant === "err" ? "red" : "amber");
+        const fpInfo = formatFaceplateBadge(fpAck);
+        setConvProgress(led, `REPLY READY — ${fpInfo.label} · ${spInfo.label}`);
+      }
+    } catch (_err) {
+      setConvProgress("red", "Network error while contacting console backend");
+    } finally {
+      state.isAsking = false;
+      dom.btnConvSend.disabled = false;
+      dom.convInput.focus();
+    }
+  }
+
   /* ---------- Event Wiring ---------- */
   function bindControls() {
+    if (dom.convForm) {
+      dom.convForm.addEventListener("submit", (evt) => {
+        evt.preventDefault();
+        submitQuestion();
+      });
+    }
+
+    if (dom.btnConvSpeak) {
+      dom.btnConvSpeak.addEventListener("click", () => {
+        if (dom.btnConvSpeak.disabled) return;
+        state.speakUserTouched = true;
+        state.speakEnabled = !state.speakEnabled;
+        const voc = state.latest?.vocalizer || { enabled: false };
+        const sleep = state.latest?.sleep || {};
+        const isLive = state.latest?.meta?.telemetry_mode === "live";
+        renderVocalizerStatus(voc, sleep, isLive);
+      });
+    }
     dom.btnTelemetrySim.addEventListener("click", () => {
       postAction("/api/mode", { mode: "simulated" });
     });
@@ -1134,6 +1525,8 @@
             resizeCanvas();
             drawTelemetryScope();
           });
+        } else if (target === "chat" && dom.convHistory) {
+          dom.convHistory.scrollTop = dom.convHistory.scrollHeight;
         } else if (target === "log" && state.autoScroll) {
           dom.eventLog.scrollTop = dom.eventLog.scrollHeight;
         }

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -24,8 +25,11 @@ if str(REPO_ROOT) not in sys.path:
 from flask import Flask, jsonify, render_template, request
 
 from vex3.auth import authorize_command_request
+from vex3.conversation import ConversationValidationError
 from vex3.engine import VexConsoleEngine
 from vex3.state_bus import CommandValidationError, DEFAULT_COMMAND_TTL_SECONDS
+
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_:-]{1,64}$")
 
 
 def create_app(
@@ -78,10 +82,11 @@ def create_app(
             {
                 "status": "ok",
                 "unit": "VEX",
-                "version": "3.0",
+                "version": "3.1",
                 "mode": vex_engine.mode,
                 "core_status": snap["core"]["status"],
                 "home_assistant_status": snap["home_assistant"]["status"],
+                "vocalizer_state": snap["vocalizer"]["state"],
             }
         )
 
@@ -198,6 +203,50 @@ def create_app(
         except CommandValidationError as exc:
             return jsonify({"error": str(exc), "status": "REJECTED"}), 400
         return jsonify(resp), status_code
+
+    @flask_app.route("/api/conversation/ask", methods=["POST"])
+    def conversation_ask():
+        denied = _guard_command()
+        if denied is not None:
+            return denied
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "Request body must be a JSON object", "status": "REJECTED"}), 400
+        question = body.get("question")
+        speak = body.get("speak", True)
+        if not isinstance(speak, bool):
+            return jsonify({"error": "speak must be a boolean", "status": "REJECTED"}), 400
+        source = body.get("source", "console_text")
+        if not isinstance(source, str):
+            return jsonify({"error": "source must be a string", "status": "REJECTED"}), 400
+        try:
+            status_code, resp = vex_engine.ask_conversation(
+                question,
+                speak=speak,
+                source=source,
+            )
+        except ConversationValidationError as exc:
+            return jsonify({"error": str(exc), "status": "REJECTED"}), 400
+        return jsonify(resp), status_code
+
+    @flask_app.route("/api/vocalizer/status")
+    def vocalizer_status():
+        denied = _guard_command()
+        if denied is not None:
+            return denied
+        return jsonify(vex_engine.get_vocalizer_status())
+
+    @flask_app.route("/api/vocalizer/requests/<request_id>")
+    def vocalizer_request_status(request_id: str):
+        denied = _guard_command()
+        if denied is not None:
+            return denied
+        if not _SAFE_REQUEST_ID_RE.match(request_id):
+            return jsonify({"error": "Invalid request_id format", "status": "REJECTED"}), 400
+        rec = vex_engine.get_vocalizer_request(request_id)
+        if rec is None:
+            return jsonify({"request_id": request_id, "status": "NOT_FOUND"}), 404
+        return jsonify(rec)
 
     return flask_app
 

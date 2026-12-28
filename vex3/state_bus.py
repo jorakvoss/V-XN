@@ -37,8 +37,13 @@ VALID_ACK_STATUSES = frozenset(
 )
 
 ALLOWED_COMMANDS = frozenset(
-    {"ping", "set_control_mode", "toggle_bolt", "set_sarcasm", "wake"}
+    {"ping", "set_control_mode", "toggle_bolt", "set_sarcasm", "wake", "display_reply"}
 )
+
+VALID_EXPRESSIONS = frozenset(
+    {"NEUTRAL", "AMUSED", "SMUG", "SUSPICIOUS", "ANNOYED", "ALERT"}
+)
+VALID_CONV_SOURCES = frozenset({"console_text", "voice_assist"})
 
 
 class CommandValidationError(ValueError):
@@ -236,6 +241,78 @@ def validate_command_payload(action: Any, payload: Any) -> dict[str, Any]:
             raise CommandValidationError("level must be between 0 and 100")
         return {"level": val}
 
+    if action == "display_reply":
+        allowed_keys = {
+            "turn_id",
+            "question",
+            "reply",
+            "chirp",
+            "expression",
+            "mood",
+            "source",
+            "duration_s",
+        }
+        extra = set(payload.keys()) - allowed_keys
+        if extra:
+            raise CommandValidationError(f"Unexpected payload keys: {sorted(extra)}")
+
+        turn_id = payload.get("turn_id")
+        if not isinstance(turn_id, str) or not turn_id.strip() or len(turn_id.strip()) > 64:
+            raise CommandValidationError("turn_id must be a non-empty string (<= 64 chars)")
+        clean_turn_id = "".join(
+            c for c in turn_id.strip() if c.isalnum() or c in (":", "-", "_")
+        )
+        if clean_turn_id != turn_id.strip():
+            raise CommandValidationError("turn_id contains invalid characters")
+
+        def _clean_text(val: Any, field: str, max_len: int, required: bool = True) -> str:
+            if val is None and not required:
+                return ""
+            if not isinstance(val, str):
+                raise CommandValidationError(f"{field} must be a string")
+            cleaned = " ".join("".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in val).split())
+            if required and not cleaned:
+                raise CommandValidationError(f"{field} cannot be empty")
+            if len(cleaned) > max_len:
+                raise CommandValidationError(f"{field} exceeds {max_len} characters")
+            return cleaned
+
+        question = _clean_text(payload.get("question"), "question", 200, required=True)
+        reply = _clean_text(payload.get("reply"), "reply", 280, required=True)
+        chirp = _clean_text(payload.get("chirp", ""), "chirp", 32, required=False)
+        mood = _clean_text(payload.get("mood", ""), "mood", 32, required=False)
+
+        expr_raw = payload.get("expression", "NEUTRAL")
+        if not isinstance(expr_raw, str) or expr_raw.upper() not in VALID_EXPRESSIONS:
+            raise CommandValidationError(
+                f"expression must be one of {sorted(VALID_EXPRESSIONS)}"
+            )
+        expression = expr_raw.upper()
+
+        src_raw = payload.get("source", "console_text")
+        if not isinstance(src_raw, str) or src_raw not in VALID_CONV_SOURCES:
+            raise CommandValidationError(
+                f"source must be one of {sorted(VALID_CONV_SOURCES)}"
+            )
+
+        dur_raw = payload.get("duration_s", 8.0)
+        if isinstance(dur_raw, bool) or not isinstance(dur_raw, (int, float)):
+            raise CommandValidationError("duration_s must be a number")
+        duration_s = float(dur_raw)
+        if not (3.0 <= duration_s <= 15.0):
+            raise CommandValidationError("duration_s must be between 3.0 and 15.0")
+
+        return {
+            "turn_id": clean_turn_id,
+            "question": question,
+            "reply": reply,
+            "chirp": chirp,
+            "expression": expression,
+            "mood": mood,
+            "source": src_raw,
+            "duration_s": round(duration_s, 2),
+        }
+
     raise CommandValidationError(f"Unhandled command action: {action!r}")
 
 
@@ -294,6 +371,17 @@ def build_default_state() -> dict[str, Any]:
             "simulated": True,
             "override_attempts": 0,
             "reacted_at": None,
+        },
+        "conversation": {
+            "active": False,
+            "turn_id": None,
+            "question": None,
+            "reply": None,
+            "chirp": None,
+            "expression": "NEUTRAL",
+            "source": None,
+            "updated_at": None,
+            "recent_turns": [],
         },
         "events": [],
     }

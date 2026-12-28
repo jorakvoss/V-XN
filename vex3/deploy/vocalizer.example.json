@@ -1,0 +1,19 @@
+{
+  "_comment": "Recommended production transport: ha_webhook (local-only HA automation). Copy to ~/.config/vex/vocalizer.json (chmod 600) on the Raspberry Pi 5. NEVER commit real values. satellite_entity_id and token_file are ignored for ha_webhook and only needed if using the optional ha_service fallback.",
+  "enabled": false,
+  "transport": "ha_webhook",
+  "ha_url": "http://<home-assistant-ip>:8123",
+  "webhook_id": "<generate-random-32-char-webhook-id>",
+  "secret_file": "~/.config/vex/ha_vocalizer_secret",
+  "satellite_entity_id": "assist_satellite.<your_echo_dot_entity>",
+  "token_file": "~/.config/vex/ha_vocalizer_token",
+  "preannounce": false,
+  "timeout_seconds": 4.0,
+  "min_interval_seconds": 4.0,
+  "ambiguous_cooldown_seconds": 10.0,
+  "dedupe_window_seconds": 15.0,
+  "max_per_minute": 8,
+  "max_chars": 260,
+  "ttl_seconds": 10.0,
+  "respect_overnight_standby": true
+}

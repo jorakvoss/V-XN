@@ -1,0 +1,56 @@
+# Recommended Home Assistant-side restricted vocalizer automation (template)
+#
+# Why this is preferred over a general HA Long-Lived Access Token:
+# - Enforces a SINGLE fixed satellite target and a SINGLE action
+#   (`assist_satellite.announce` with `preannounce: false`) inside Home Assistant.
+# - `local_only: true` restricts calls to your local network.
+# - `mode: single` prevents overlapping announcements on the HA side.
+# - `trace.stored_traces: 0` prevents Home Assistant from persisting webhook
+#   payloads (conversation text and shared secret) in automation debug traces.
+# - Verifies a shared secret stored in HA `secrets.yaml` (never in git)
+#   matching `~/.config/vex/ha_vocalizer_secret` on the Raspberry Pi 5.
+# - Even if compromised, this webhook CANNOT control lights, locks, switches,
+#   or read any Home Assistant entities.
+#
+# Privacy & Log Retention Notes (Home Assistant):
+# - `trace: stored_traces: 0` disables stored automation traces for this rule.
+# - Avoid setting `homeassistant.components.webhook` or
+#   `homeassistant.components.automation` to `debug` logging in `configuration.yaml`.
+# - Optionally exclude `automation.vex_3_1_restricted_vocalizer_announce` from
+#   Home Assistant `recorder:` and `logbook:` if you do not want trigger
+#   timestamps recorded in HA history.
+#
+# 1. Add to Home Assistant `secrets.yaml`:
+#      vex_vocalizer_webhook_id: "<generate-random-32-char-webhook-id>"
+#      vex_vocalizer_secret: "<generate-random-32-char-shared-secret>"
+#
+# 2. Add this automation in Home Assistant (replacing the satellite entity_id):
+
+alias: VEX 3.1 Restricted Vocalizer Announce
+description: Single-target local-only speech endpoint for Vex (no unrestricted HA control)
+mode: single
+max_exceeded: silent
+trace:
+  stored_traces: 0
+variables:
+  expected_secret: !secret vex_vocalizer_secret
+triggers:
+  - trigger: webhook
+    webhook_id: !secret vex_vocalizer_webhook_id
+    allowed_methods:
+      - POST
+    local_only: true
+conditions:
+  - condition: template
+    value_template: >
+      {{ trigger.json is mapping
+         and (trigger.json.secret | default('') | string) == expected_secret
+         and (trigger.json.message | default('') | string | trim | length) > 0
+         and (trigger.json.message | default('') | string | length) <= 260 }}
+actions:
+  - action: assist_satellite.announce
+    target:
+      entity_id: assist_satellite.<your_echo_dot_entity>
+    data:
+      message: "{{ trigger.json.message | string | trim }}"
+      preannounce: false

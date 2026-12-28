@@ -318,6 +318,16 @@ class Vex:
         self.bolt_reacted_at = None
         self._next_bolt_probe_at = 0.0
 
+        # VEX 3.1 conversational reply & iris expression state (non-blocking, RAM-only)
+        self.conv_until = 0.0
+        self.conv_turn_id = None
+        self.conv_question = None
+        self.conv_reply = ""
+        self.conv_expression = "NEUTRAL"
+        self.conv_source = None
+        self.conv_updated_at = None
+        self._recent_turns = deque(maxlen=10)
+
         self._session_id = uuid.uuid4().hex[:8]
         self._event_seq = 0
         self._events = deque(maxlen=MAX_EVENTS)
@@ -789,6 +799,95 @@ class Vex:
                     result={"sarcasm_level": self.sarcasm_level, "sarcasm_tier": tier},
                 )
 
+            elif action == "display_reply":
+                turn_id = payload["turn_id"]
+                question = payload["question"]
+                reply = payload["reply"]
+                chirp = payload.get("chirp") or self.personality.pick_chirp(exclude=self.chirp)
+                expression = payload.get("expression", "NEUTRAL")
+                source = payload.get("source", "console_text")
+                req_duration = float(payload.get("duration_s", 8.0))
+
+                pages, _ = message_layout(str(reply))
+                reading_seconds = sum(
+                    max(3.0, len(" ".join(page).split()) * 0.4)
+                    for page in pages
+                )
+                effective_duration = max(req_duration, min(18.0, reading_seconds + 1.0))
+
+                now_iso = utcnow_iso()
+                self.conv_turn_id = turn_id
+                self.conv_question = question
+                self.conv_reply = reply
+                self.conv_expression = expression
+                self.conv_source = source
+                self.conv_updated_at = now_iso
+                self._recent_turns.append(
+                    {
+                        "turn_id": turn_id,
+                        "question": question,
+                        "reply": reply,
+                        "chirp": chirp,
+                        "expression": expression,
+                        "source": source,
+                        "timestamp": datetime.now().strftime("%H:%M:%S"),
+                    }
+                )
+
+                if standby:
+                    # Respect overnight standby: keep /dev/fb1 dark and do not wake display.
+                    self.conv_until = 0.0
+                    self._log_event(
+                        "INFO",
+                        "COMMS",
+                        f"Turn {turn_id} deferred on faceplate (overnight standby)",
+                    )
+                    self._safe_ack(
+                        t,
+                        cmd_id,
+                        status="DEFERRED_OVERNIGHT",
+                        action=action,
+                        detail="Faceplate kept dark during overnight standby",
+                        result={
+                            "turn_id": turn_id,
+                            "displayed": False,
+                            "visual_reaction_deferred": True,
+                            "pages": len(pages),
+                        },
+                    )
+                else:
+                    woke_from_nap = self.nap_started is not None
+                    self.nap_started = None
+                    self.nap_end = None
+                    self.next_nap = t + random.uniform(*NAP_INTERVAL)
+
+                    self.conv_until = t + effective_duration
+                    self.category = "comms"
+                    self.message = reply
+                    self.chirp = chirp
+                    self.message_id += 1
+                    self.message_source = "conversation"
+                    # Protect reply from being cut short by routine status messages.
+                    # Conversational turns live in state["conversation"]["recent_turns"]
+                    # rather than routine system event logs to avoid duplicate clutter.
+                    self.next_message = max(self.next_message, self.conv_until)
+                    self._safe_ack(
+                        t,
+                        cmd_id,
+                        status="EXECUTED",
+                        action=action,
+                        detail="Conversational reply displayed on faceplate",
+                        result={
+                            "turn_id": turn_id,
+                            "displayed": True,
+                            "expression": expression,
+                            "chirp": chirp,
+                            "pages": len(pages),
+                            "duration_s": round(effective_duration, 1),
+                            "woke_from_nap": woke_from_nap,
+                        },
+                    )
+
     def update(self, t, overnight):
         if overnight:
             return
@@ -811,11 +910,12 @@ class Vex:
             message = self.pick(category)
             source = self.personality.source_name
 
-            # Motion reactions, bolt reactions, and naps take priority over HA commentary.
+            # Motion, bolt, conversational replies, and naps take priority over HA commentary.
             if (
                 t >= self.ha_next_comment
                 and t >= self.motion_until
                 and t >= self.bolt_reaction_until
+                and t >= self.conv_until
                 and self.nap_started is None
             ):
                 try:
@@ -918,6 +1018,7 @@ class Vex:
         sleep_state = self._current_sleep_state(t, overnight, standby)
         motion_active = (not standby) and (t < self.motion_until)
         bolt_reacting = (not standby) and (t < self.bolt_reaction_until)
+        conv_active = (not standby) and (t < self.conv_until)
 
         if reacting:
             active_title = (
@@ -935,6 +1036,10 @@ class Vex:
             active_title = "VEX // MOTION DETECTED"
             active_message = self.motion_message
             active_category = "motion"
+        elif conv_active:
+            active_title = "VEX // RESPONSE"
+            active_message = self.conv_reply
+            active_category = "comms"
         elif sleep_state in ("DROWSY", "SLEEPING"):
             active_title = "VEX // SLEEP MODE" if sleep_state == "SLEEPING" else "VEX // DROWSY"
             active_message = SLEEP_MESSAGE
@@ -1017,6 +1122,17 @@ class Vex:
                 "override_attempts": self.bolt_override_attempts,
                 "reacted_at": self.bolt_reacted_at,
             },
+            "conversation": {
+                "active": conv_active,
+                "turn_id": self.conv_turn_id,
+                "question": self.conv_question,
+                "reply": self.conv_reply or None,
+                "chirp": self.chirp,
+                "expression": self.conv_expression if conv_active else "NEUTRAL",
+                "source": self.conv_source,
+                "updated_at": self.conv_updated_at,
+                "recent_turns": list(self._recent_turns),
+            },
             "events": list(self._events),
         }
 
@@ -1053,15 +1169,29 @@ class Vex:
             and t < self.bolt_reaction_until
         )
 
+        motion_active = (
+            not reacting
+            and not bolt_reacting
+            and t < self.motion_until
+        )
+
+        conv_active = (
+            not reacting
+            and not bolt_reacting
+            and not motion_active
+            and t < self.conv_until
+        )
+
         sleeping = (
             self.nap_started is not None
             and not reacting
             and not bolt_reacting
+            and not conv_active
         )
 
         title = "VEX // " + self.category.upper()
         message = self.message
-        if t < self.motion_until:
+        if motion_active:
             title = "VEX // MOTION DETECTED"
             message = self.motion_message
 
@@ -1082,6 +1212,30 @@ class Vex:
         if self.bolt_engaged and not sleeping and not reacting:
             left_open = min(left_open, 0.72)
             right_open = min(right_open, 0.76)
+
+        if conv_active:
+            title = "VEX // RESPONSE"
+            message = self.conv_reply
+            expr = self.conv_expression
+            if expr == "SMUG":
+                left_open = min(left_open, 0.84)
+                right_open = min(right_open, 0.62)
+                left_x = 2
+                right_x = 1
+            elif expr == "SUSPICIOUS":
+                left_open = min(left_open, 0.36)
+                right_open = min(right_open, 0.62)
+                left_x = right_x = 0
+            elif expr == "ANNOYED":
+                left_open = min(left_open, 0.30)
+                right_open = min(right_open, 0.36)
+                left_x = right_x = 0
+            elif expr == "ALERT":
+                left_open = right_open = 1.0
+                left_x = right_x = 0
+            elif expr == "AMUSED":
+                left_open = min(left_open, 0.96)
+                right_open = min(right_open, 0.96)
 
         if sleeping:
             age = t - self.nap_started

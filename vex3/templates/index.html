@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>VEX 3.0 // Astromech Diagnostics Console</title>
+  <title>VEX 3.1 // Astromech Diagnostics Console</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
 </head>
 <body data-active-tab="core" data-telemetry-mode="simulated">
@@ -42,7 +42,7 @@
               <button type="button" id="btn-telemetry-live" class="mode-sw-btn" title="Live local Raspberry Pi 5 telemetry and Vex Core state">LIVE</button>
             </div>
           </div>
-          <p class="brand-sub">DIAGNOSTICS &amp; TELEMETRY CONSOLE // V3.0</p>
+          <p class="brand-sub">DIAGNOSTICS &amp; TELEMETRY CONSOLE // V3.1</p>
         </div>
       </div>
 
@@ -413,18 +413,64 @@
         </article>
       </section>
 
-      <!-- COLUMN 3: SCROLLING SYSTEM EVENT LOG -->
-      <section class="hud-col col-log" data-tab-panel="log">
-        <article class="panel panel-log">
-          <header class="panel-header">
-            <span class="panel-title"><span class="accent-bar"></span>SYSTEM EVENT LOG</span>
-            <div class="log-actions">
-              <span id="log-count" class="panel-meta mono-val">0 EVT</span>
-              <button type="button" id="btn-autoscroll" class="btn-tiny btn-tiny-active">AUTO</button>
+      <!-- COLUMN 3: CONVERSATION & SCROLLING SYSTEM EVENT LOG -->
+      <section class="hud-col col-comms">
+        <!-- CONVERSATION PANEL (RAM-ONLY BOUNDED HISTORY + COMPACT INPUT) -->
+        <div class="comms-slot comms-chat-slot" data-tab-panel="chat">
+          <article id="panel-conversation" class="panel panel-conversation">
+            <header class="panel-header">
+              <span class="panel-title">
+                <span class="accent-bar"></span>CONVERSATION
+              </span>
+              <div class="conv-hdr-meta">
+                <span id="conv-vocalizer-pill" class="ds-badge ds-disabled" title="Echo Dot vocalizer availability">SPEECH: OFF</span>
+                <span id="conv-turn-count" class="panel-meta mono-val">0/10</span>
+              </div>
+            </header>
+
+            <div id="conv-history" class="conv-history" role="log" aria-live="polite" aria-label="Vex conversation history">
+              <div class="conv-empty">Ask Vex about CPU, temp, Pi-hole, house climate, lights, motion, or just spar.</div>
             </div>
-          </header>
-          <div id="event-log" class="event-log" role="log" aria-live="polite"></div>
-        </article>
+
+            <div id="conv-progress" class="conv-progress" aria-live="polite">
+              <span id="conv-progress-led" class="led led-off"></span>
+              <span id="conv-progress-text" class="conv-progress-text">READY — RAM-only transcript (max 10 turns)</span>
+            </div>
+
+            <form id="conv-form" class="conv-form" autocomplete="off">
+              <input
+                id="conv-input"
+                class="conv-input"
+                type="text"
+                maxlength="200"
+                placeholder="Ask Vex (Enter to send)..."
+                aria-label="Ask Vex a question"
+              />
+              <button
+                type="button"
+                id="btn-conv-speak"
+                class="btn-tiny conv-speak-btn"
+                aria-pressed="false"
+                title="Toggle Echo Dot speech output for conversational replies"
+              >SPEAK</button>
+              <button type="submit" id="btn-conv-send" class="btn-mini btn-red conv-send-btn">SEND</button>
+            </form>
+          </article>
+        </div>
+
+        <!-- SCROLLING SYSTEM EVENT LOG (SEPARATE FROM CONVERSATION HISTORY) -->
+        <div class="comms-slot comms-log-slot" data-tab-panel="log">
+          <article class="panel panel-log">
+            <header class="panel-header">
+              <span class="panel-title"><span class="accent-bar"></span>SYSTEM EVENT LOG</span>
+              <div class="log-actions">
+                <span id="log-count" class="panel-meta mono-val">0 EVT</span>
+                <button type="button" id="btn-autoscroll" class="btn-tiny btn-tiny-active">AUTO</button>
+              </div>
+            </header>
+            <div id="event-log" class="event-log" role="log" aria-live="polite"></div>
+          </article>
+        </div>
       </section>
     </main>
 
@@ -436,10 +482,14 @@
       </button>
       <button type="button" class="touch-tab" data-tab="systems">
         <span class="tab-code">02</span>
-        <span class="tab-label">SYSTEMS</span>
+        <span class="tab-label">SYS</span>
+      </button>
+      <button type="button" class="touch-tab" data-tab="chat">
+        <span class="tab-code">03</span>
+        <span class="tab-label">CHAT</span>
       </button>
       <button type="button" class="touch-tab" data-tab="log">
-        <span class="tab-code">03</span>
+        <span class="tab-code">04</span>
         <span class="tab-label">LOG</span>
       </button>
     </nav>

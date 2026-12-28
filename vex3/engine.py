@@ -28,6 +28,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from vex3.conversation import (
+    ConversationEngine,
+    ConversationValidationError,
+    MAX_TRANSCRIPT_TURNS,
+)
 from vex3.ha_reader import HomeAssistantReader
 from vex3.hardware import LiveHardwareReader
 from vex3.personality_bridge import (
@@ -47,6 +52,10 @@ from vex3.state_bus import (
     utcnow_iso,
     validate_command_payload,
 )
+from vex3.vocalizer import RestrictedVocalizer
+
+
+MAX_CONV_PER_MINUTE = 20
 
 
 SIM_HARDWARE_SPECS = {
@@ -82,6 +91,10 @@ class VexConsoleEngine:
         enable_ha: bool | None = None,
         hardware_reader: LiveHardwareReader | None = None,
         personality_bridge: PersonalityBridge | None = None,
+        conversation_engine: ConversationEngine | None = None,
+        vocalizer: RestrictedVocalizer | None = None,
+        vocalizer_config_path: str | Path | None = None,
+        max_conv_per_minute: int = MAX_CONV_PER_MINUTE,
         stale_seconds: float = DEFAULT_STALE_SECONDS,
     ) -> None:
         self._lock = threading.Lock()
@@ -92,6 +105,19 @@ class VexConsoleEngine:
         self.ha_reader = ha_reader if ha_reader is not None else HomeAssistantReader(enabled=enable_ha)
         self.hardware_reader = hardware_reader if hardware_reader is not None else LiveHardwareReader()
         self.personality = personality_bridge if personality_bridge is not None else PersonalityBridge()
+        self.conversation = (
+            conversation_engine
+            if conversation_engine is not None
+            else ConversationEngine(personality_bridge=self.personality)
+        )
+        self.vocalizer = (
+            vocalizer
+            if vocalizer is not None
+            else RestrictedVocalizer(config_path=vocalizer_config_path)
+        )
+        self._max_conv_per_minute = max(1, int(max_conv_per_minute))
+        self._conv_timestamps: deque[float] = deque()
+        self._turn_meta: dict[str, dict[str, Any]] = {}
 
         self._start_time = time.monotonic()
         self._base_uptime_seconds = (4 * 86400) + (11 * 3600) + (23 * 60) + 14
@@ -395,6 +421,93 @@ class VexConsoleEngine:
         else:
             self._advance_sim_locked(now)
 
+    def _refresh_turn_meta_locked(
+        self,
+        turn_id: str,
+        *,
+        core_status: str,
+        core_conv: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
+        meta = self._turn_meta.get(turn_id)
+        fp_ack = dict(meta["faceplate_ack"]) if (meta and meta.get("faceplate_ack")) else None
+        speech = dict(meta["speech"]) if (meta and meta.get("speech")) else None
+
+        # Refresh queued faceplate ack if Vex Core acknowledged asynchronously
+        if fp_ack and fp_ack.get("status") == "QUEUED" and fp_ack.get("command_id"):
+            try:
+                latest_ack = self.state_bus.get_command_ack(str(fp_ack["command_id"]))
+            except OSError:
+                latest_ack = None
+            if latest_ack is not None:
+                fp_ack = {
+                    "command_id": fp_ack["command_id"],
+                    "turn_id": turn_id,
+                    "action": "display_reply",
+                    "status": latest_ack.get("status", "UNKNOWN"),
+                    "displayed": latest_ack.get("status") == "EXECUTED",
+                    "detail": latest_ack.get("detail", ""),
+                    "executed_at": latest_ack.get("executed_at"),
+                }
+                if meta is not None:
+                    meta["faceplate_ack"] = dict(fp_ack)
+
+        # Refresh speech status from RestrictedVocalizer worker (never fabricates confirmation)
+        if speech and speech.get("request_id"):
+            latest_speech = self.vocalizer.get_request_status(str(speech["request_id"]))
+            if latest_speech is not None:
+                speech = latest_speech
+                if meta is not None:
+                    meta["speech"] = dict(speech)
+
+        core_synced = False
+        if core_status == "ONLINE" and isinstance(core_conv, dict):
+            if core_conv.get("turn_id") == turn_id:
+                core_synced = True
+            else:
+                for ct in core_conv.get("recent_turns", []):
+                    if isinstance(ct, dict) and ct.get("turn_id") == turn_id:
+                        core_synced = True
+                        break
+
+        return fp_ack, speech, core_synced
+
+    def _build_conversation_block_locked(
+        self,
+        *,
+        core_status: str,
+        core_conv: dict[str, Any] | None,
+        simulated: bool,
+    ) -> dict[str, Any]:
+        turns = self.conversation.get_transcript()
+        enriched: list[dict[str, Any]] = []
+        for t in turns:
+            tid = t["turn_id"]
+            fp_ack, speech, core_synced = self._refresh_turn_meta_locked(
+                tid, core_status=core_status, core_conv=core_conv
+            )
+            item = dict(t)
+            item["faceplate_ack"] = fp_ack
+            item["speech"] = speech
+            item["core_synced"] = core_synced
+            enriched.append(item)
+
+        active_expr = "NEUTRAL"
+        active_turn_id = None
+        if not simulated and core_status == "ONLINE" and isinstance(core_conv, dict):
+            active_turn_id = core_conv.get("turn_id") if core_conv.get("active") else None
+            active_expr = str(core_conv.get("expression") or "NEUTRAL")
+        elif enriched:
+            active_expr = str(enriched[-1].get("expression") or "NEUTRAL")
+
+        return {
+            "max_turns": MAX_TRANSCRIPT_TURNS,
+            "turn_count": len(enriched),
+            "active_turn_id": active_turn_id,
+            "active_expression": active_expr,
+            "faceplate_sync": "SIMULATED" if simulated else core_status,
+            "recent_turns": enriched,
+        }
+
     def _build_sim_snapshot_locked(self) -> dict[str, Any]:
         now = time.monotonic()
         uptime_secs = int(self._base_uptime_seconds + (now - self._start_time))
@@ -554,6 +667,10 @@ class VexConsoleEngine:
                 "source": self.personality.source_name,
                 "data_state": "SIMULATED",
             },
+            "vocalizer": self.vocalizer.get_status(simulated=True, overnight_standby=False),
+            "conversation": self._build_conversation_block_locked(
+                core_status="SIMULATED", core_conv=None, simulated=True
+            ),
             "events": merge_events(self._sim_events, limit=MAX_EVENTS),
         }
 
@@ -582,9 +699,10 @@ class VexConsoleEngine:
             c_mot = core_state.get("motion", {})
             c_ctrl = core_state.get("control", {})
             c_bolt = core_state.get("restraining_bolt", {})
+            c_conv = core_state.get("conversation", {})
             c_events = core_state.get("events", [])
         else:
-            c_core = c_sleep = c_pers = c_mot = c_ctrl = c_bolt = {}
+            c_core = c_sleep = c_pers = c_mot = c_ctrl = c_bolt = c_conv = {}
             c_events = []
 
         # Core summary block
@@ -787,6 +905,11 @@ class VexConsoleEngine:
         # deduplicated by stable unique ID, rolling capacity of latest 100 events.
         merged_events = merge_events(c_events, self._live_console_events, limit=MAX_EVENTS)
 
+        is_overnight_standby = (
+            str(sleep_block.get("state", "")).upper() == "OVERNIGHT_STANDBY"
+            or (bool(sleep_block.get("overnight")) and bool(sleep_block.get("display_blank")))
+        )
+
         return {
             "meta": {
                 "unit": "VEX",
@@ -819,6 +942,15 @@ class VexConsoleEngine:
             "control": ctrl_block,
             "restraining_bolt": bolt_block,
             "personality": pers_block,
+            "vocalizer": self.vocalizer.get_status(
+                simulated=False,
+                overnight_standby=is_overnight_standby,
+            ),
+            "conversation": self._build_conversation_block_locked(
+                core_status=core_status,
+                core_conv=c_conv if isinstance(c_conv, dict) else None,
+                simulated=False,
+            ),
             "events": merged_events,
         }
 
@@ -1064,3 +1196,197 @@ class VexConsoleEngine:
             return self.state_bus.get_command_ack(command_id)
         except OSError:
             return None
+
+    # ---------- VEX 3.1 Conversation & Vocalizer API ----------
+
+    def ask_conversation(
+        self,
+        question: str,
+        *,
+        speak: bool = True,
+        source: str = "console_text",
+        wait_for_ack_s: float = 0.25,
+    ) -> tuple[int, dict[str, Any]]:
+        """Process a conversational question, sync faceplate if online, and optionally dispatch speech.
+
+        Guarantees:
+        - Always returns a truthful text reply (HTTP 200) even when Vex Core is
+          offline/stale or the vocalizer is disabled/unavailable.
+        - Never touches live state_bus or real speech endpoints in simulation mode.
+        - Keeps conversational Q&A separate from routine system event log.
+        """
+        now_mono = time.monotonic()
+        with self._lock:
+            cutoff = now_mono - 60.0
+            while self._conv_timestamps and self._conv_timestamps[0] < cutoff:
+                self._conv_timestamps.popleft()
+            if len(self._conv_timestamps) >= self._max_conv_per_minute:
+                return (
+                    429,
+                    {
+                        "error": f"Conversation rate limit reached ({self._max_conv_per_minute}/min)",
+                        "status": "RATE_LIMITED",
+                    },
+                )
+
+        snap = self.get_snapshot()
+        # May raise ConversationValidationError (mapped to HTTP 400 by app.py)
+        turn = self.conversation.ask(
+            question,
+            snapshot=snap,
+            source=source,
+            speak_requested=bool(speak),
+        )
+
+        with self._lock:
+            self._conv_timestamps.append(time.monotonic())
+
+        is_simulated = bool(snap["meta"].get("simulated", False))
+        sleep_blk = snap.get("sleep", {})
+        sleep_state = str(sleep_blk.get("state", "UNAVAILABLE")).upper()
+        is_overnight = sleep_state == "OVERNIGHT_STANDBY" or (
+            bool(sleep_blk.get("overnight")) and bool(sleep_blk.get("display_blank"))
+        )
+        core_status = str(snap.get("core", {}).get("status", "OFFLINE")).upper()
+
+        # 1. Faceplate synchronization (strictly isolated in SIM mode; non-fatal if core offline/stale)
+        faceplate_ack: dict[str, Any]
+        if is_simulated:
+            with self._lock:
+                self._sim_category = "conversation"
+                self._sim_title = "VEX // REPLY"
+                self._sim_message = turn["display_text"]
+                self._sim_chirp = turn["chirp"]
+                self._sim_message_id += 1
+            faceplate_ack = {
+                "command_id": None,
+                "turn_id": turn["turn_id"],
+                "action": "display_reply",
+                "status": "SIMULATED",
+                "displayed": False,
+                "detail": "Simulation mode does not update live SPI faceplate",
+                "simulated": True,
+            }
+        elif core_status != "ONLINE":
+            faceplate_ack = {
+                "command_id": None,
+                "turn_id": turn["turn_id"],
+                "action": "display_reply",
+                "status": f"CORE_{core_status}",
+                "displayed": False,
+                "detail": f"Vex Core is {core_status}; text reply shown in console only",
+            }
+        else:
+            cmd_payload = {
+                "turn_id": turn["turn_id"],
+                "question": turn["question"],
+                "reply": turn["display_text"],
+                "chirp": turn["chirp"],
+                "expression": turn["expression"],
+                "mood": turn["mood"],
+                "source": turn["source"],
+            }
+            try:
+                envelope = self.state_bus.enqueue_command(
+                    "display_reply",
+                    cmd_payload,
+                    source="diagnostics_console",
+                )
+                cmd_id = envelope["command_id"]
+                ack = None
+                deadline = time.monotonic() + max(0.0, float(wait_for_ack_s))
+                while time.monotonic() < deadline:
+                    ack = self.state_bus.get_command_ack(cmd_id)
+                    if ack is not None:
+                        break
+                    time.sleep(0.02)
+
+                if ack is not None:
+                    faceplate_ack = {
+                        "command_id": cmd_id,
+                        "turn_id": turn["turn_id"],
+                        "action": "display_reply",
+                        "status": ack.get("status", "UNKNOWN"),
+                        "displayed": ack.get("status") == "EXECUTED",
+                        "detail": ack.get("detail", ""),
+                        "executed_at": ack.get("executed_at"),
+                    }
+                else:
+                    faceplate_ack = {
+                        "command_id": cmd_id,
+                        "turn_id": turn["turn_id"],
+                        "action": "display_reply",
+                        "status": "QUEUED",
+                        "displayed": False,
+                        "detail": "Reply queued for native SPI faceplate",
+                        "expires_at": envelope["expires_at"],
+                    }
+            except OSError as exc:
+                faceplate_ack = {
+                    "command_id": None,
+                    "turn_id": turn["turn_id"],
+                    "action": "display_reply",
+                    "status": "STATE_BUS_UNAVAILABLE",
+                    "displayed": False,
+                    "detail": f"State bus unavailable ({exc}); replied in console only",
+                }
+
+        # 2. Asynchronous restricted speech playback (never blocks or raises)
+        speech_rec = self.vocalizer.submit(
+            turn["spoken_text"],
+            speak_requested=bool(speak),
+            simulated=is_simulated,
+            overnight_standby=is_overnight,
+            source=source,
+        )
+
+        # 3. Persist correlated turn metadata in RAM (bounded)
+        with self._lock:
+            self._turn_meta[turn["turn_id"]] = {
+                "faceplate_ack": dict(faceplate_ack),
+                "speech": dict(speech_rec),
+            }
+            while len(self._turn_meta) > MAX_TRANSCRIPT_TURNS * 3:
+                oldest_key = next(iter(self._turn_meta))
+                del self._turn_meta[oldest_key]
+
+        fresh_snap = self.get_snapshot()
+        # Pull most up-to-date turn entry from snapshot (captures fast async vocalizer transitions)
+        enriched_turn = None
+        for t in reversed(fresh_snap["conversation"]["recent_turns"]):
+            if t["turn_id"] == turn["turn_id"]:
+                enriched_turn = t
+                break
+        if enriched_turn is None:
+            enriched_turn = {**turn, "faceplate_ack": faceplate_ack, "speech": speech_rec}
+
+        return (
+            200,
+            {
+                "turn": enriched_turn,
+                "faceplate_ack": enriched_turn.get("faceplate_ack") or faceplate_ack,
+                "speech": enriched_turn.get("speech") or speech_rec,
+                "vocalizer": fresh_snap["vocalizer"],
+                "conversation": fresh_snap["conversation"],
+                "snapshot": fresh_snap,
+            },
+        )
+
+    def get_vocalizer_status(self) -> dict[str, Any]:
+        snap = self.get_snapshot()
+        return snap["vocalizer"]
+
+    def get_vocalizer_request(self, request_id: str) -> dict[str, Any] | None:
+        rec = self.vocalizer.get_request_status(request_id)
+        if rec is not None:
+            with self._lock:
+                for meta in self._turn_meta.values():
+                    sp = meta.get("speech")
+                    if isinstance(sp, dict) and sp.get("request_id") == request_id:
+                        meta["speech"] = dict(rec)
+                        break
+        return rec
+
+    def shutdown(self) -> None:
+        """Stop background vocalizer worker cleanly."""
+        self.vocalizer.shutdown()
