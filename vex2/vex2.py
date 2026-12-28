@@ -11,6 +11,7 @@ import serial
 import struct
 import sys
 import time
+import uuid
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -43,6 +44,7 @@ from vex3.personality_bridge import (
 from vex3.state_bus import (
     MAX_EVENTS,
     StateBus,
+    make_event,
     resolve_effective_control,
     utcnow_iso,
 )
@@ -316,6 +318,7 @@ class Vex:
         self.bolt_reacted_at = None
         self._next_bolt_probe_at = 0.0
 
+        self._session_id = uuid.uuid4().hex[:8]
         self._event_seq = 0
         self._events = deque(maxlen=MAX_EVENTS)
         self._state_dirty = True
@@ -329,13 +332,14 @@ class Vex:
     def _log_event(self, level, subsystem, message):
         self._event_seq += 1
         self._events.append(
-            {
-                "id": self._event_seq,
-                "timestamp": datetime.now().strftime("%H:%M:%S"),
-                "level": level,
-                "subsystem": subsystem,
-                "message": str(message),
-            }
+            make_event(
+                "core",
+                self._event_seq,
+                level,
+                subsystem,
+                str(message),
+                session_id=self._session_id,
+            )
         )
         self._state_dirty = True
 

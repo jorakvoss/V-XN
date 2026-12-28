@@ -14,11 +14,12 @@
   const SCOPE_FPS_MS = 250; // 4 FPS throttled oscilloscope sweep (low Pi 5 CPU)
   const SARCASM_SEGMENT_COUNT = 20;
   const MAX_DISPLAY_CORES = 8;
+  const MAX_LOG_EVENTS = 100;
 
   const state = {
     latest: null,
     lastMessageKey: null,
-    lastEventKey: "",
+    renderedEventIds: [],
     renderedCoreCount: 0,
     autoScroll: true,
     sweepPhase: 0,
@@ -745,45 +746,144 @@
     drawTelemetryScope();
   }
 
+  function getEventId(evt) {
+    if (evt && evt.id !== undefined && evt.id !== null && String(evt.id).trim() !== "") {
+      return String(evt.id);
+    }
+    return `anon:${evt?.ts_ns || 0}:${evt?.timestamp || ""}:${evt?.subsystem || ""}:${evt?.message || ""}`;
+  }
+
+  function createLogRow(evt, id) {
+    const row = document.createElement("div");
+    row.className = `log-entry log-${evt.level || "INFO"}`;
+    row.dataset.eventId = id;
+
+    const ts = document.createElement("span");
+    ts.className = "log-ts";
+    ts.textContent = evt.timestamp || "--:--:--";
+
+    const lvl = document.createElement("span");
+    lvl.className = "log-lvl";
+    lvl.textContent = evt.level || "INFO";
+
+    const sub = document.createElement("span");
+    sub.className = "log-sub";
+    sub.textContent = evt.subsystem || "SYS";
+
+    const msg = document.createElement("span");
+    msg.className = "log-msg";
+    msg.textContent = evt.message || "";
+
+    row.append(ts, lvl, sub, msg);
+    return row;
+  }
+
+  function sameEventIds(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  function findRollingOverlap(prevIds, nextIds) {
+    if (prevIds.length === 0 || nextIds.length === 0) return null;
+    const firstNext = nextIds[0];
+    const dropCount = prevIds.indexOf(firstNext);
+    if (dropCount === -1) return null;
+    const keepCount = prevIds.length - dropCount;
+    if (keepCount > nextIds.length) return null;
+    for (let i = 0; i < keepCount; i += 1) {
+      if (prevIds[dropCount + i] !== nextIds[i]) return null;
+    }
+    return { dropCount, appendStart: keepCount };
+  }
+
   function renderEvents(events) {
     if (!Array.isArray(events)) return;
-    dom.logCount.textContent = `${events.length} EVT`;
 
-    // Build a lightweight fingerprint so mode switches cleanly re-render the log
-    const lastEvt = events[events.length - 1];
-    const key = `${events.length}:${lastEvt ? `${lastEvt.id}:${lastEvt.message}` : ""}`;
-    if (key === state.lastEventKey) return;
-    state.lastEventKey = key;
+    // Deduplicate by stable ID while preserving server chronological order,
+    // and enforce rolling capacity of latest MAX_LOG_EVENTS (100) entries.
+    const seen = new Set();
+    const deduped = [];
+    for (let i = 0; i < events.length; i += 1) {
+      const evt = events[i];
+      if (!evt || typeof evt !== "object") continue;
+      const id = getEventId(evt);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      deduped.push({ evt, id });
+    }
+    const capped = deduped.slice(-MAX_LOG_EVENTS);
+    const nextIds = capped.map((item) => item.id);
 
-    const frag = document.createDocumentFragment();
-    events.slice(-80).forEach((evt) => {
-      const row = document.createElement("div");
-      row.className = `log-entry log-${evt.level || "INFO"}`;
+    dom.logCount.textContent = `${capped.length} EVT`;
 
-      const ts = document.createElement("span");
-      ts.className = "log-ts";
-      ts.textContent = evt.timestamp || "--:--:--";
+    // Detect any change across the entire ordered ID list (works even when buffer is full)
+    if (sameEventIds(state.renderedEventIds, nextIds)) return;
 
-      const lvl = document.createElement("span");
-      lvl.className = "log-lvl";
-      lvl.textContent = evt.level || "INFO";
+    // Capture manual scroll anchor when AUTO is disabled so reading position never jumps
+    let savedScrollTop = 0;
+    let anchorId = null;
+    let anchorOffset = 0;
+    if (!state.autoScroll && dom.eventLog.children.length > 0) {
+      savedScrollTop = dom.eventLog.scrollTop;
+      const children = dom.eventLog.children;
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (child.offsetTop + child.offsetHeight >= savedScrollTop) {
+          anchorId = child.dataset.eventId || null;
+          anchorOffset = child.offsetTop - savedScrollTop;
+          break;
+        }
+      }
+    }
 
-      const sub = document.createElement("span");
-      sub.className = "log-sub";
-      sub.textContent = evt.subsystem || "SYS";
+    const overlap = findRollingOverlap(state.renderedEventIds, nextIds);
+    if (overlap !== null && dom.eventLog.children.length === state.renderedEventIds.length) {
+      // Fast incremental path: trim oldest dropped rows and append only new rows
+      for (let i = 0; i < overlap.dropCount; i += 1) {
+        if (dom.eventLog.firstElementChild) {
+          dom.eventLog.removeChild(dom.eventLog.firstElementChild);
+        }
+      }
+      if (overlap.appendStart < capped.length) {
+        const frag = document.createDocumentFragment();
+        for (let i = overlap.appendStart; i < capped.length; i += 1) {
+          frag.appendChild(createLogRow(capped[i].evt, capped[i].id));
+        }
+        dom.eventLog.appendChild(frag);
+      }
+    } else {
+      // Full rebuild path (initial load, mode switch, or interleaved timestamp)
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < capped.length; i += 1) {
+        frag.appendChild(createLogRow(capped[i].evt, capped[i].id));
+      }
+      dom.eventLog.innerHTML = "";
+      dom.eventLog.appendChild(frag);
+    }
 
-      const msg = document.createElement("span");
-      msg.className = "log-msg";
-      msg.textContent = evt.message || "";
+    state.renderedEventIds = nextIds;
 
-      row.append(ts, lvl, sub, msg);
-      frag.appendChild(row);
-    });
-
-    dom.eventLog.innerHTML = "";
-    dom.eventLog.appendChild(frag);
     if (state.autoScroll) {
       dom.eventLog.scrollTop = dom.eventLog.scrollHeight;
+    } else if (anchorId) {
+      let anchorEl = null;
+      const children = dom.eventLog.children;
+      for (let i = 0; i < children.length; i += 1) {
+        if (children[i].dataset.eventId === anchorId) {
+          anchorEl = children[i];
+          break;
+        }
+      }
+      if (anchorEl) {
+        dom.eventLog.scrollTop = Math.max(0, anchorEl.offsetTop - anchorOffset);
+      } else {
+        dom.eventLog.scrollTop = savedScrollTop;
+      }
+    } else {
+      dom.eventLog.scrollTop = savedScrollTop;
     }
   }
 

@@ -41,6 +41,8 @@ from vex3.state_bus import (
     DEFAULT_STALE_SECONDS,
     MAX_EVENTS,
     StateBus,
+    make_event,
+    merge_events,
     resolve_effective_control,
     utcnow_iso,
     validate_command_payload,
@@ -137,6 +139,7 @@ class VexConsoleEngine:
 
         self._sim_cpu_history: deque[float] = deque(maxlen=40)
         self._sim_temp_history: deque[float] = deque(maxlen=40)
+        self._session_id = uuid.uuid4().hex[:8]
         self._sim_events: deque[dict[str, Any]] = deque(maxlen=MAX_EVENTS)
         self._sim_event_seq = 0
         self._sim_acks: dict[str, dict[str, Any]] = {}
@@ -146,8 +149,8 @@ class VexConsoleEngine:
         self._live_temp_history: deque[float | None] = deque(maxlen=40)
         self._latest_live_hw: dict[str, Any] | None = None
         self._last_live_uv_alert = False
-        self._live_console_events: deque[dict[str, Any]] = deque(maxlen=40)
-        self._live_console_event_seq = 100_000
+        self._live_console_events: deque[dict[str, Any]] = deque(maxlen=MAX_EVENTS)
+        self._live_console_event_seq = 0
 
         self._seed_sim_history()
         self._seed_sim_events()
@@ -176,25 +179,27 @@ class VexConsoleEngine:
     def _push_sim_event(self, level: str, subsystem: str, message: str) -> None:
         self._sim_event_seq += 1
         self._sim_events.append(
-            {
-                "id": self._sim_event_seq,
-                "timestamp": self._now_str(),
-                "level": level,
-                "subsystem": subsystem,
-                "message": message,
-            }
+            make_event(
+                "sim",
+                self._sim_event_seq,
+                level,
+                subsystem,
+                message,
+                session_id=self._session_id,
+            )
         )
 
     def _push_live_console_event(self, level: str, subsystem: str, message: str) -> None:
         self._live_console_event_seq += 1
         self._live_console_events.append(
-            {
-                "id": self._live_console_event_seq,
-                "timestamp": self._now_str(),
-                "level": level,
-                "subsystem": subsystem,
-                "message": message,
-            }
+            make_event(
+                "console",
+                self._live_console_event_seq,
+                level,
+                subsystem,
+                message,
+                session_id=self._session_id,
+            )
         )
 
     def _seed_sim_events(self) -> None:
@@ -549,7 +554,7 @@ class VexConsoleEngine:
                 "source": self.personality.source_name,
                 "data_state": "SIMULATED",
             },
-            "events": list(self._sim_events),
+            "events": merge_events(self._sim_events, limit=MAX_EVENTS),
         }
 
     def _build_live_snapshot_locked(self) -> dict[str, Any]:
@@ -778,14 +783,9 @@ class VexConsoleEngine:
                 "data_state": "UNAVAILABLE",
             }
 
-        # Merge Vex Core events + console-local live hardware events cleanly
-        merged_events: list[dict[str, Any]] = []
-        if isinstance(c_events, list):
-            for evt in c_events:
-                if isinstance(evt, dict):
-                    merged_events.append(evt)
-        merged_events.extend(self._live_console_events)
-        merged_events = merged_events[-MAX_EVENTS:]
+        # Merge Vex Core events + console-local live events chronologically,
+        # deduplicated by stable unique ID, rolling capacity of latest 100 events.
+        merged_events = merge_events(c_events, self._live_console_events, limit=MAX_EVENTS)
 
         return {
             "meta": {

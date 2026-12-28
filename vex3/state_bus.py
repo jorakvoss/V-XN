@@ -29,7 +29,7 @@ DEFAULT_COMMAND_TTL_SECONDS = 15.0
 MIN_COMMAND_TTL_SECONDS = 1.0
 MAX_COMMAND_TTL_SECONDS = 120.0
 MAX_ACK_FILES = 100
-MAX_EVENTS = 80
+MAX_EVENTS = 100
 MAX_SEEN_COMMAND_IDS = 512
 
 VALID_ACK_STATUSES = frozenset(
@@ -51,6 +51,82 @@ def utcnow() -> datetime:
 
 def utcnow_iso() -> str:
     return utcnow().isoformat()
+
+
+def make_event(
+    source: str,
+    seq: int,
+    level: str,
+    subsystem: str,
+    message: str,
+    *,
+    session_id: str | None = None,
+    ts_ns: int | None = None,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Create a chronologically sortable event with a stable unique identifier."""
+    now_ns = time.time_ns() if ts_ns is None else int(ts_ns)
+    if timestamp is None:
+        display_ts = datetime.fromtimestamp(now_ns / 1_000_000_000).strftime("%H:%M:%S")
+    else:
+        display_ts = str(timestamp)
+    sess = session_id or "default"
+    event_id = f"{source}:{sess}:{int(seq)}"
+    return {
+        "id": event_id,
+        "seq": int(seq),
+        "source": str(source),
+        "ts_ns": now_ns,
+        "timestamp": display_ts,
+        "level": str(level),
+        "subsystem": str(subsystem),
+        "message": str(message),
+    }
+
+
+def _event_sort_key(evt: dict[str, Any], arrival_index: int) -> tuple[int, int, str, int]:
+    raw_ts = evt.get("ts_ns")
+    ts_val = int(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else 0
+    raw_seq = evt.get("seq")
+    seq_val = int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else arrival_index
+    eid = str(evt.get("id", ""))
+    return (ts_val, seq_val, eid, arrival_index)
+
+
+def merge_events(
+    *streams: Any,
+    limit: int = MAX_EVENTS,
+) -> list[dict[str, Any]]:
+    """Merge, deduplicate by stable ID, sort chronologically, and cap to `limit`.
+
+    Ordering: oldest event first (top), newest event last (bottom).
+    Automatically discards the oldest events once capacity (`limit`) is reached.
+    """
+    deduped: dict[str, tuple[int, dict[str, Any]]] = {}
+    arrival = 0
+
+    for stream in streams:
+        if not stream:
+            continue
+        for evt in stream:
+            if not isinstance(evt, dict):
+                continue
+            raw_id = evt.get("id")
+            if raw_id is None or str(raw_id).strip() == "":
+                key = f"anon:{evt.get('ts_ns', 0)}:{evt.get('timestamp', '')}:{evt.get('subsystem', '')}:{evt.get('message', '')}"
+            else:
+                key = str(raw_id)
+            if key not in deduped:
+                deduped[key] = (arrival, evt)
+            arrival += 1
+
+    ordered = sorted(
+        deduped.values(),
+        key=lambda item: _event_sort_key(item[1], item[0]),
+    )
+    events = [item[1] for item in ordered]
+    cap = max(1, int(limit))
+    return events[-cap:]
 
 
 def resolve_state_dir(override: str | Path | None = None) -> Path:
