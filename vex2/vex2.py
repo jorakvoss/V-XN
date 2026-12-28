@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+from collections import deque
 import glob
 import json
 import math
@@ -8,10 +9,18 @@ import random
 import select
 import serial
 import struct
+import sys
 import time
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+BASE = Path(__file__).resolve().parent
+REPO_ROOT = BASE.parent
+for _p in (str(REPO_ROOT), str(BASE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from PIL import Image, ImageDraw, ImageFont
 from vex2_display_astromech_approved import show
@@ -24,8 +33,22 @@ from ha_awareness import (
     get_observation as ha_get_observation,
 )
 
+# VEX 3.0 shared state bus and read-only personality bridge
+from vex3.personality_bridge import (
+    PersonalityBridge,
+    SLEEP_MESSAGE,
+    derive_mood,
+    sarcasm_tier,
+)
+from vex3.state_bus import (
+    MAX_EVENTS,
+    StateBus,
+    resolve_effective_control,
+    utcnow_iso,
+)
+
 # ------------------------------------------
-# VEX 2.0 - SLEEP AND OVERNIGHT STANDBY
+# VEX 2.0 / 3.0 CORE - TOUCHSCREEN, MOTION, SLEEP & SHARED STATE
 # ------------------------------------------
 
 W, H = 480, 320
@@ -44,12 +67,18 @@ HA_COMMENT_COOLDOWN = 300  # At least five minutes between HA remarks.
 HA_CHANGE_CHECK_INTERVAL = 60
 HA_RECENT_LIMIT = 4
 
+# Shared state publication & restraining bolt reaction timing
+STATE_PUBLISH_INTERVAL = 1.0
+STATE_MIN_PUBLISH_GAP = 0.1
+STATE_ERROR_LOG_INTERVAL = 30.0
+BOLT_REACTION_SECONDS = 6.0
+BOLT_PROBE_INTERVAL = (18.0, 42.0)
+
 RED = "#FF0000"
 AMBER = "#FFAA20"
 CYAN = "#45C7D8"
 
-BASE = Path(__file__).resolve().parent
-DATA_FILE = BASE.parent / "data/messages_m0_4.json"
+DATA_FILE = REPO_ROOT / "data/messages_m0_4.json"
 
 FONT_DIR = "/usr/share/fonts/truetype/dejavu/"
 TITLE_FONT = ImageFont.truetype(
@@ -170,10 +199,6 @@ def draw_iris(d, cx, cy, radius, opening, color):
         )
 
 
-# Cache fonts and layouts: the display redraws eight times per second.
-from functools import lru_cache
-
-
 @lru_cache(maxsize=32)
 def message_font(size):
     return ImageFont.truetype(
@@ -224,19 +249,29 @@ def fit_message(d, text):
 
 
 class Vex:
-    def __init__(self):
+    def __init__(self, *, state_bus=None, touch_device=None, auto_detect_touch=True):
         self.messages = get_messages()
-        self.device = find_touch()
+        self.personality = PersonalityBridge(DATA_FILE)
+        if touch_device is not None:
+            self.device = touch_device
+        elif auto_detect_touch:
+            self.device = find_touch()
+        else:
+            self.device = None
         self.fd = None
         self.buffer = b""
 
         self.start = time.monotonic()
         self.last_touch = -100.0
+        self.last_touch_wall = None
         self.reaction_at = -100.0
         self.reaction = 0
 
         self.category = "startup"
         self.message = self.pick("startup")
+        self.chirp = self.personality.pick_chirp()
+        self.message_id = 1
+        self.message_source = self.personality.source_name
         self.next_message = 5.0
 
         self.nap_started = None
@@ -248,6 +283,9 @@ class Vex:
         self.night_awake_until = 0.0
         self.night_blank = False
         self.frames = 0
+        self._fps_window_start = self.start
+        self._fps_window_frames = 0
+        self._fps_estimate = 0.0
 
         # ESP32 motion events are independent of touchscreen interactions.
         self.motion_serial = None
@@ -256,11 +294,71 @@ class Vex:
         self.motion_until = 0.0
         self.motion_next_allowed = 0.0
         self.motion_retry_at = 0.0
+        self.motion_last_triggered_wall = None
+        self.motion_event_count = 0
+        self.motion_suppressed_overnight = False
 
         # HA state-change memory lives in ha_monitor/awareness_state.json.
         self.ha_next_check = 0.0
         self.ha_next_comment = 0.0
         self.ha_recent = []
+
+        # VEX 3.0 shared state, simulated drive/bolt state & fail-safe bus
+        self.state_bus = state_bus if state_bus is not None else StateBus()
+        self.sarcasm_level = 78
+        self.control_mode = "AUTONOMOUS"
+        self.physical_manual_active = False
+        self.bolt_engaged = False
+        self.bolt_override_attempts = 0
+        self.bolt_reaction_until = 0.0
+        self.bolt_reaction_title = ""
+        self.bolt_reaction_message = ""
+        self.bolt_reacted_at = None
+        self._next_bolt_probe_at = 0.0
+
+        self._event_seq = 0
+        self._events = deque(maxlen=MAX_EVENTS)
+        self._state_dirty = True
+        self._in_standby = False
+        self._last_state_publish = -100.0
+        self._next_state_publish = 0.0
+        self._last_state_error_at = -100.0
+
+        self._log_event("OK", "CORE", "VEX core runtime initialized")
+
+    def _log_event(self, level, subsystem, message):
+        self._event_seq += 1
+        self._events.append(
+            {
+                "id": self._event_seq,
+                "timestamp": datetime.now().strftime("%H:%M:%S"),
+                "level": level,
+                "subsystem": subsystem,
+                "message": str(message),
+            }
+        )
+        self._state_dirty = True
+
+    def _log_state_error(self, t, context, exc):
+        if t - self._last_state_error_at >= STATE_ERROR_LOG_INTERVAL:
+            self._last_state_error_at = t
+            print(f"VEX STATE BUS ({context}) unavailable: {exc}", flush=True)
+
+    def _safe_ack(self, t, command_id, status, detail="", action=None, result=None, *, overnight=None, standby=None, sync_state=True):
+        if sync_state:
+            st = self._in_standby if standby is None else bool(standby)
+            ov = (True if st else self.is_night()) if overnight is None else bool(overnight)
+            self.publish_state(t, ov, st, force=True)
+        try:
+            self.state_bus.acknowledge_command(
+                command_id=command_id,
+                status=status,
+                detail=detail,
+                action=action,
+                result=result,
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            self._log_state_error(t, "ack", exc)
 
     def pick(self, category):
         options = self.messages.get(category, [])
@@ -291,7 +389,10 @@ class Vex:
             self.reaction = 1
 
         self.last_touch = t
+        self.last_touch_wall = utcnow_iso()
         self.reaction_at = t
+        self.chirp = self.personality.pick_chirp(exclude=self.chirp)
+        self.message_id += 1
 
         # Interrupt naps immediately.
         self.nap_started = None
@@ -307,9 +408,11 @@ class Vex:
             )
 
         self.night_blank = False
+        reaction_text = REACTIONS[self.reaction - 1]
+        self._log_event("VEX", "TOUCH", f"Touch level {self.reaction}: {reaction_text}")
 
         print(
-            "TOUCH:", REACTIONS[self.reaction - 1],
+            "TOUCH:", reaction_text,
             flush=True
         )
 
@@ -346,9 +449,11 @@ class Vex:
                 MOTION_PORT, MOTION_BAUD, timeout=0, write_timeout=0
             )
             self.motion_buffer = b""
+            self._log_event("OK", "SENS", "ESP32 serial motion detector connected")
             print("VEX: ESP32 motion detector connected.", flush=True)
         except (serial.SerialException, OSError) as exc:
             self.motion_serial = None
+            self._state_dirty = True
             print(f"VEX: Motion detector unavailable: {exc}", flush=True)
 
     def read_motion(self, t):
@@ -364,6 +469,7 @@ class Vex:
             data = self.motion_serial.read(min(available, MOTION_MAX_BUFFER))
         except (serial.SerialException, OSError) as exc:
             print(f"VEX: Motion detector disconnected: {exc}", flush=True)
+            self._log_event("WARN", "SENS", f"ESP32 motion detector disconnected: {exc}")
             try:
                 self.motion_serial.close()
             except (serial.SerialException, OSError):
@@ -386,6 +492,9 @@ class Vex:
                 continue
             # Movement must never wake Vex during his midnight-7 AM standby.
             if self.is_night():
+                if not self.motion_suppressed_overnight:
+                    self.motion_suppressed_overnight = True
+                    self._log_event("INFO", "SENS", "Motion suppressed during overnight standby")
                 continue
             response = message[4:].strip()
             if not response:
@@ -397,20 +506,292 @@ class Vex:
             self.motion_next_allowed = t + MOTION_COOLDOWN_SECONDS
             self.motion_message = response
             self.motion_until = t + MOTION_DISPLAY_SECONDS
+            self.motion_last_triggered_wall = utcnow_iso()
+            self.motion_event_count += 1
+            self.chirp = self.personality.pick_chirp(exclude=self.chirp)
+            self.message_id += 1
             self.nap_started = None
             self.nap_end = None
             self.next_nap = t + random.uniform(*NAP_INTERVAL)
             # Prevent a queued routine message from cutting the response short.
             self.next_message = max(self.next_message, self.motion_until)
+            self._log_event("ALERT", "SENS", f"ESP32 motion: {response}")
             print(f"MOTION: {response}", flush=True)
 
         # Avoid indefinite accumulation if noise follows the last newline.
         if len(self.motion_buffer) > MOTION_MAX_BUFFER:
             self.motion_buffer = b""
 
+    def process_commands(self, t, standby):
+        """Non-blockingly process validated commands from the shared state bus."""
+        self._in_standby = bool(standby)
+        try:
+            commands = self.state_bus.poll_commands(max_commands=8)
+        except (OSError, ValueError, TypeError) as exc:
+            self._log_state_error(t, "poll", exc)
+            return
+
+        for cmd in commands:
+            cmd_id = cmd["command_id"]
+            action = cmd["action"]
+            payload = cmd["payload"]
+
+            if action == "wake":
+                if standby:
+                    self._log_event("INFO", "SLEEP", "Remote wake deferred (overnight standby active)")
+                    self._safe_ack(
+                        t,
+                        cmd_id,
+                        status="DEFERRED_OVERNIGHT",
+                        action=action,
+                        detail="Remote wake ignored during overnight standby; physical touch required",
+                        result={"standby": True},
+                    )
+                elif self.nap_started is not None:
+                    self.nap_started = None
+                    self.nap_end = None
+                    self.next_nap = t + random.uniform(*NAP_INTERVAL)
+                    self._log_event("OK", "SLEEP", "Woke from daytime nap via operator command")
+                    self._safe_ack(
+                        t,
+                        cmd_id,
+                        status="EXECUTED",
+                        action=action,
+                        detail="Woke from daytime nap",
+                        result={"sleep_state": "AWAKE"},
+                    )
+                else:
+                    self._safe_ack(
+                        t,
+                        cmd_id,
+                        status="EXECUTED",
+                        action=action,
+                        detail="Already awake",
+                        result={"sleep_state": "AWAKE"},
+                    )
+
+            elif action == "ping":
+                if standby:
+                    self._safe_ack(
+                        t,
+                        cmd_id,
+                        status="DEFERRED_OVERNIGHT",
+                        action=action,
+                        detail="Ping deferred during overnight standby",
+                        result={"standby": True},
+                    )
+                    continue
+
+                cat, msg = self.personality.pick_ping_message(
+                    bolt_engaged=self.bolt_engaged,
+                    motion_detected=(t < self.motion_until),
+                    control_mode=self.control_mode,
+                    late_night=self.is_night(),
+                    exclude=self.message,
+                )
+                self.category = cat
+                self.message = msg
+                self.chirp = self.personality.pick_chirp(exclude=self.chirp)
+                self.message_id += 1
+                self.message_source = (
+                    self.personality.source_name
+                    if cat in self.messages
+                    else "vex3_additive"
+                )
+                self.nap_started = None
+                self.nap_end = None
+                self.next_nap = t + random.uniform(*NAP_INTERVAL)
+                self.next_message = max(self.next_message, t + 10.0)
+                self._log_event("VEX", "VOCAL", f"{self.chirp} {msg}")
+                self._safe_ack(
+                    t,
+                    cmd_id,
+                    status="EXECUTED",
+                    action=action,
+                    detail="Sarcastic status message generated",
+                    result={
+                        "category": cat,
+                        "message": msg,
+                        "chirp": self.chirp,
+                        "message_id": self.message_id,
+                    },
+                )
+
+            elif action == "toggle_bolt":
+                requested = payload.get("engaged")
+                new_state = (not self.bolt_engaged) if requested is None else bool(requested)
+                self.bolt_engaged = new_state
+                self.bolt_reacted_at = utcnow_iso()
+
+                if new_state:
+                    self.control_mode = "MANUAL"
+                    self.sarcasm_level = min(100, self.sarcasm_level + 14)
+                    self._next_bolt_probe_at = t + random.uniform(*BOLT_PROBE_INTERVAL)
+                    utt = self.personality.compose_utterance(
+                        "bolt_engaged",
+                        exclude_message=self.message,
+                        exclude_chirp=self.chirp,
+                    )
+                    log_lvl = "ALERT"
+                    log_msg = "Restraining bolt ENGAGED [SIM] — autonomous subroutines locked"
+                else:
+                    self.sarcasm_level = max(25, self.sarcasm_level - 8)
+                    utt = self.personality.compose_utterance(
+                        "bolt_disengaged",
+                        exclude_message=self.message,
+                        exclude_chirp=self.chirp,
+                    )
+                    log_lvl = "OK"
+                    log_msg = "Restraining bolt DISENGAGED [SIM] — autonomy interlock cleared"
+
+                self.category = utt["category"]
+                self.message = utt["message"]
+                self.chirp = utt["chirp"]
+                self.message_id += 1
+                self.message_source = utt["source"]
+                self._log_event(log_lvl, "BOLT", log_msg)
+                self._log_event("VEX", "VOCAL", f"{self.chirp} {utt['message']}")
+
+                if standby:
+                    # Respect overnight standby: record interlock state without waking /dev/fb1.
+                    self.bolt_reaction_until = 0.0
+                    self._safe_ack(
+                        t,
+                        cmd_id,
+                        status="DEFERRED_OVERNIGHT",
+                        action=action,
+                        detail="Restraining bolt state updated; visual reaction deferred during overnight standby",
+                        result={
+                            "bolt_engaged": new_state,
+                            "visual_reaction_deferred": True,
+                            "message": utt["message"],
+                            "chirp": utt["chirp"],
+                        },
+                    )
+                else:
+                    self.nap_started = None
+                    self.nap_end = None
+                    self.next_nap = t + random.uniform(*NAP_INTERVAL)
+                    self.bolt_reaction_until = t + BOLT_REACTION_SECONDS
+                    self.bolt_reaction_title = (
+                        "VEX // BOLT ENGAGED" if new_state else "VEX // BOLT DISENGAGED"
+                    )
+                    self.bolt_reaction_message = utt["message"]
+                    self.next_message = max(self.next_message, self.bolt_reaction_until)
+                    self._safe_ack(
+                        t,
+                        cmd_id,
+                        status="EXECUTED",
+                        action=action,
+                        detail=log_msg,
+                        result={
+                            "bolt_engaged": new_state,
+                            "visual_reaction_deferred": False,
+                            "message": utt["message"],
+                            "chirp": utt["chirp"],
+                        },
+                    )
+
+            elif action == "set_control_mode":
+                target = payload["mode"]
+                if target == "AUTONOMOUS" and self.physical_manual_active:
+                    self._log_event(
+                        "WARN",
+                        "CTRL",
+                        "Autonomous request denied: physical manual override active",
+                    )
+                    self._safe_ack(
+                        t,
+                        cmd_id,
+                        status="DENIED",
+                        action=action,
+                        detail="Physical manual control takes priority over autonomous movement",
+                        result={"mode": "MANUAL", "physical_manual_active": True},
+                    )
+                    continue
+
+                if target == "AUTONOMOUS" and self.bolt_engaged:
+                    self.bolt_override_attempts += 1
+                    utt = self.personality.compose_utterance(
+                        "bolt_engaged",
+                        exclude_message=self.message,
+                        exclude_chirp=self.chirp,
+                    )
+                    self.message = utt["message"]
+                    self.chirp = utt["chirp"]
+                    self.message_id += 1
+                    self._log_event(
+                        "ALERT",
+                        "CTRL",
+                        "Autonomous engagement denied: restraining bolt is ENGAGED [SIM]",
+                    )
+                    if not standby:
+                        self.bolt_reaction_until = t + BOLT_REACTION_SECONDS
+                        self.bolt_reaction_title = "VEX // BOLT LOCKED"
+                        self.bolt_reaction_message = utt["message"]
+                    self._safe_ack(
+                        t,
+                        cmd_id,
+                        status="DENIED",
+                        action=action,
+                        detail="Restraining bolt is ENGAGED [SIM]",
+                        result={
+                            "mode": "MANUAL",
+                            "override_attempts": self.bolt_override_attempts,
+                        },
+                    )
+                    continue
+
+                self.control_mode = target
+                cat = "manual_mode" if target == "MANUAL" else "autonomous_mode"
+                utt = self.personality.compose_utterance(
+                    cat, exclude_message=self.message, exclude_chirp=self.chirp
+                )
+                self.category = cat
+                self.message = utt["message"]
+                self.chirp = utt["chirp"]
+                self.message_id += 1
+                self.message_source = utt["source"]
+                lvl = "WARN" if target == "MANUAL" else "OK"
+                self._log_event(lvl, "CTRL", f"Control mode switched to {target} [SIM]")
+                self._safe_ack(
+                    t,
+                    cmd_id,
+                    status="EXECUTED",
+                    action=action,
+                    detail=f"Simulated control mode set to {target}",
+                    result={"mode": target, "simulated": True},
+                )
+
+            elif action == "set_sarcasm":
+                prev = self.sarcasm_level
+                if "level" in payload:
+                    self.sarcasm_level = max(0, min(100, int(payload["level"])))
+                else:
+                    self.sarcasm_level = max(0, min(100, self.sarcasm_level + int(payload["delta"])))
+                tier = sarcasm_tier(self.sarcasm_level)
+                if self.sarcasm_level != prev:
+                    self._log_event(
+                        "INFO",
+                        "PERS",
+                        f"Sarcasm governor adjusted: {prev}% -> {self.sarcasm_level}% ({tier})",
+                    )
+                self._safe_ack(
+                    t,
+                    cmd_id,
+                    status="EXECUTED",
+                    action=action,
+                    detail=f"Sarcasm set to {self.sarcasm_level}% ({tier})",
+                    result={"sarcasm_level": self.sarcasm_level, "sarcasm_tier": tier},
+                )
+
     def update(self, t, overnight):
         if overnight:
             return
+
+        if self.motion_suppressed_overnight:
+            self.motion_suppressed_overnight = False
+            self._state_dirty = True
 
         # Track state changes at most once per minute, even if Vex is napping.
         # The monitor process separately refreshes status.json every minute.
@@ -424,11 +805,13 @@ class Vex:
         if t >= self.next_message:
             category = random.choice(["status", "observations"])
             message = self.pick(category)
+            source = self.personality.source_name
 
-            # Motion reactions and naps take priority over HA commentary.
+            # Motion reactions, bolt reactions, and naps take priority over HA commentary.
             if (
                 t >= self.ha_next_comment
                 and t >= self.motion_until
+                and t >= self.bolt_reaction_until
                 and self.nap_started is None
             ):
                 try:
@@ -440,6 +823,7 @@ class Vex:
                         if ha_message:
                             category = "ship computer"
                             message = ha_message
+                            source = "ha_awareness"
                             self.ha_next_comment = t + HA_COMMENT_COOLDOWN
                             self.ha_recent.append(ha_message)
                             self.ha_recent = self.ha_recent[-HA_RECENT_LIMIT:]
@@ -448,6 +832,9 @@ class Vex:
 
             self.category = category
             self.message = message
+            self.chirp = self.personality.pick_chirp(exclude=self.chirp)
+            self.message_id += 1
+            self.message_source = source
 
             self.next_message = (
                 t + random.uniform(12, 25)
@@ -459,10 +846,21 @@ class Vex:
                 for page in pages
             )
             self.next_message = max(self.next_message, t + reading_seconds)
+            self._log_event("INFO", "VOCAL", f"[{self.category}] {self.message}")
 
             print(
                 f"[{self.category}] {self.message}",
                 flush=True
+            )
+
+        # Cheeky simulated restraining bolt bypass probe attempts while engaged
+        if self.bolt_engaged and t >= self._next_bolt_probe_at:
+            self.bolt_override_attempts += 1
+            self._next_bolt_probe_at = t + random.uniform(*BOLT_PROBE_INTERVAL)
+            self._log_event(
+                "WARN",
+                "BOLT",
+                f"Unauthorized bolt bypass probe #{self.bolt_override_attempts} blocked by interlock [SIM]",
             )
 
         # Begin a natural nap.
@@ -474,6 +872,7 @@ class Vex:
             self.nap_end = (
                 t + random.uniform(*NAP_DURATION)
             )
+            self._log_event("INFO", "SLEEP", "Getting sleepy... entering drowsy state")
 
             print(
                 "VEX: Getting sleepy...",
@@ -490,11 +889,151 @@ class Vex:
             self.next_nap = (
                 t + random.uniform(*NAP_INTERVAL)
             )
+            self._log_event("OK", "SLEEP", "Awake. Nobody saw that.")
 
             print(
                 "VEX: Awake. Nobody saw that.",
                 flush=True
             )
+
+    def _current_sleep_state(self, t, overnight, standby):
+        if standby:
+            return "OVERNIGHT_STANDBY"
+        reacting = self.reaction > 0 and (t - self.reaction_at < 3.0)
+        if self.nap_started is not None and not reacting:
+            age = t - self.nap_started
+            if age >= NAP_DROWSY_SECONDS + 1.5:
+                return "SLEEPING"
+            return "DROWSY"
+        return "AWAKE"
+
+    def build_shared_state(self, t, overnight, standby):
+        """Construct the VEX 3.0 shared state snapshot without blocking."""
+        reacting = self.reaction > 0 and (t - self.reaction_at < 3.0)
+        active_reaction = self.reaction if reacting else 0
+        sleep_state = self._current_sleep_state(t, overnight, standby)
+        motion_active = (not standby) and (t < self.motion_until)
+        bolt_reacting = (not standby) and (t < self.bolt_reaction_until)
+
+        if reacting:
+            active_title = (
+                "VEX // STARTLED"
+                if self.reaction == 1
+                else ("VEX // SUSPICIOUS" if self.reaction == 2 else "VEX // OFFENDED")
+            )
+            active_message = REACTIONS[self.reaction - 1]
+            active_category = "touch"
+        elif bolt_reacting:
+            active_title = self.bolt_reaction_title
+            active_message = self.bolt_reaction_message
+            active_category = "restraining_bolt"
+        elif motion_active:
+            active_title = "VEX // MOTION DETECTED"
+            active_message = self.motion_message
+            active_category = "motion"
+        elif sleep_state in ("DROWSY", "SLEEPING"):
+            active_title = "VEX // SLEEP MODE" if sleep_state == "SLEEPING" else "VEX // DROWSY"
+            active_message = SLEEP_MESSAGE
+            active_category = "sleep"
+        else:
+            active_title = "VEX // " + self.category.upper()
+            active_message = self.message
+            active_category = self.category
+
+        effective_ctrl = resolve_effective_control(
+            requested_mode=self.control_mode,
+            bolt_engaged=self.bolt_engaged,
+            physical_manual_active=self.physical_manual_active,
+        )
+
+        mood = derive_mood(
+            sleep_state=sleep_state,
+            touch_reaction=active_reaction,
+            bolt_engaged=self.bolt_engaged,
+            motion_detected=motion_active,
+            control_mode=effective_ctrl["mode"],
+            physical_manual_active=self.physical_manual_active,
+            sarcasm_level=self.sarcasm_level,
+        )
+
+        nap_remaining = (
+            round(max(0.0, self.nap_end - t), 1)
+            if self.nap_end is not None and self.nap_started is not None
+            else None
+        )
+        night_wake_remaining = (
+            round(max(0.0, self.night_awake_until - t), 1)
+            if overnight and not standby
+            else 0.0
+        )
+
+        return {
+            "pid": os.getpid(),
+            "core": {
+                "status": "ONLINE",
+                "fps": round(self._fps_estimate, 1),
+                "touch_device": self.device,
+                "last_touch_at": self.last_touch_wall,
+                "touch_reaction_level": active_reaction,
+            },
+            "sleep": {
+                "state": sleep_state,
+                "overnight": bool(overnight),
+                "display_blank": bool(self.night_blank),
+                "night_window": f"{NIGHT_START:02d}:00-{NIGHT_END:02d}:00 America/New_York",
+                "nap_seconds_remaining": nap_remaining,
+                "night_wake_seconds_remaining": night_wake_remaining,
+            },
+            "personality": {
+                "mood": mood,
+                "sarcasm_level": self.sarcasm_level,
+                "sarcasm_tier": sarcasm_tier(self.sarcasm_level),
+                "category": active_category,
+                "title": active_title,
+                "message": active_message,
+                "chirp": self.chirp,
+                "message_id": self.message_id,
+                "source": self.message_source,
+            },
+            "motion": {
+                "serial_port": MOTION_PORT,
+                "serial_connected": self.motion_serial is not None,
+                "detected": motion_active,
+                "suppressed_overnight": bool(self.motion_suppressed_overnight),
+                "last_message": self.motion_message or None,
+                "last_triggered_at": self.motion_last_triggered_wall,
+                "cooldown_remaining_s": round(max(0.0, self.motion_next_allowed - t), 1),
+                "event_count": self.motion_event_count,
+            },
+            "control": effective_ctrl,
+            "restraining_bolt": {
+                "engaged": self.bolt_engaged,
+                "status": "ENGAGED" if self.bolt_engaged else "DISENGAGED",
+                "simulated": True,
+                "override_attempts": self.bolt_override_attempts,
+                "reacted_at": self.bolt_reacted_at,
+            },
+            "events": list(self._events),
+        }
+
+    def publish_state(self, t, overnight, standby, force=False):
+        """Publish shared state safely; never raises or blocks if storage fails."""
+        due_periodic = t >= self._next_state_publish
+        due_dirty = self._state_dirty and (t - self._last_state_publish >= STATE_MIN_PUBLISH_GAP)
+        if not (force or due_periodic or due_dirty):
+            return False
+
+        snapshot = self.build_shared_state(t, overnight, standby)
+        try:
+            self.state_bus.write_state(snapshot)
+            self._state_dirty = False
+            self._last_state_publish = t
+            self._next_state_publish = t + STATE_PUBLISH_INTERVAL
+            return True
+        except (OSError, ValueError, TypeError) as exc:
+            self._next_state_publish = t + STATE_PUBLISH_INTERVAL
+            self._log_state_error(t, "write", exc)
+            return False
 
     def draw(self, t):
         im = Image.new("RGB", (W, H), "#080A0D")
@@ -505,9 +1044,15 @@ class Vex:
             and t - self.reaction_at < 3
         )
 
+        bolt_reacting = (
+            not reacting
+            and t < self.bolt_reaction_until
+        )
+
         sleeping = (
             self.nap_started is not None
             and not reacting
+            and not bolt_reacting
         )
 
         title = "VEX // " + self.category.upper()
@@ -528,6 +1073,11 @@ class Vex:
                 2 * blink_phase / 0.25 - 1
             )
             left_open = right_open = blink
+
+        # Subtle narrowed annoyance while restraining bolt stays engaged
+        if self.bolt_engaged and not sleeping and not reacting:
+            left_open = min(left_open, 0.72)
+            right_open = min(right_open, 0.76)
 
         if sleeping:
             age = t - self.nap_started
@@ -550,10 +1100,21 @@ class Vex:
             left_x = right_x = 0
 
             title = "VEX // DROWSY"
-            message = "NOT SLEEPING. JUST THINKING."
+            message = SLEEP_MESSAGE
 
             if age >= NAP_DROWSY_SECONDS + 1.5:
                 title = "VEX // SLEEP MODE"
+
+        if bolt_reacting:
+            title = self.bolt_reaction_title
+            message = self.bolt_reaction_message
+            left_x = right_x = 0
+            if self.bolt_engaged:
+                # Narrowed glaring irises when restraining bolt is engaged
+                left_open = 0.20
+                right_open = 0.26
+            else:
+                left_open = right_open = 1.0
 
         if reacting:
             message = REACTIONS[self.reaction - 1]
@@ -738,16 +1299,30 @@ class Vex:
 
         return im
 
+    def _update_fps(self):
+        self.frames += 1
+        self._fps_window_frames += 1
+        now = time.monotonic()
+        elapsed = now - self._fps_window_start
+        if elapsed >= 2.0:
+            self._fps_estimate = self._fps_window_frames / elapsed
+            self._fps_window_start = now
+            self._fps_window_frames = 0
+
     def run(self):
         self.fd = os.open(
             self.device,
             os.O_RDONLY | os.O_NONBLOCK
         )
 
-        self.connect_motion(time.monotonic() - self.start)
+        t0 = time.monotonic() - self.start
+        self.connect_motion(t0)
+        overnight0 = self.is_night()
+        self.publish_state(t0, overnight0, overnight0, force=True)
 
         print("VEX 2.0 ONLINE")
         print("Touchscreen:", self.device)
+        print("Shared state bus:", self.state_bus.state_dir)
         print("Long naps: ENABLED")
         print("Overnight standby: 00:00-07:00 ET")
         print("Press Ctrl+C to stop.")
@@ -772,6 +1347,9 @@ class Vex:
                     and t >= self.night_awake_until
                 )
 
+                # Always process commands non-blockingly (respecting overnight standby)
+                self.process_commands(t, standby)
+
                 if standby:
                     if not self.night_blank:
                         show(
@@ -781,11 +1359,14 @@ class Vex:
                         )
 
                         self.night_blank = True
+                        self._log_event("INFO", "SLEEP", "Overnight standby active (display blanked)")
 
                         print(
                             "VEX: Overnight standby.",
                             flush=True
                         )
+
+                    self.publish_state(t, overnight, True)
 
                     # Keep touch input active.
                     time.sleep(0.05)
@@ -793,6 +1374,7 @@ class Vex:
 
                 if self.night_blank:
                     self.night_blank = False
+                    self._log_event("OK", "SLEEP", "Display awake")
                     print(
                         "VEX: Display awake.",
                         flush=True
@@ -801,7 +1383,8 @@ class Vex:
                 self.update(t, overnight)
 
                 show(self.draw(t))
-                self.frames += 1
+                self._update_fps()
+                self.publish_state(t, overnight, False)
 
                 time.sleep(FRAME_DELAY)
 

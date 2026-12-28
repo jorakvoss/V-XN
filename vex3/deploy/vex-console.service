@@ -1,0 +1,43 @@
+# VEX 3.0 Web Diagnostics Console — Localhost-Only Flask Telemetry HUD
+# Target: Raspberry Pi 5 (4GB RAM), Debian 13 (Trixie)
+#
+# Hardware isolation:
+#   - Does NOT join `dialout` or `input` groups; never touches ESP32 serial,
+#     ADS7846 touch, or /dev/fb1 SPI framebuffer.
+#   - Joins `video` group only for optional read-only `vcgencmd get_throttled`.
+#   - Binds to 127.0.0.1 (localhost-only) by default.
+#
+# Install to /etc/systemd/system/vex-console.service and replace `pi` / paths as needed.
+
+[Unit]
+Description=VEX 3.0 Astromech Diagnostics Console (Flask Web UI)
+After=network.target vex-core.service
+Wants=vex-core.service
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+SupplementaryGroups=video
+WorkingDirectory=/home/pi/V-XN-3.0
+Environment="PYTHONUNBUFFERED=1"
+Environment="VEX_HOST=127.0.0.1"
+Environment="VEX_PORT=5000"
+Environment="VEX_MODE=live"
+Environment="VEX_ENABLE_HA=true"
+Environment="VEX_STATE_DIR=/run/vex"
+Environment="VEX_DEBUG=false"
+RuntimeDirectory=vex
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0027
+ExecStart=/home/pi/V-XN-3.0/vex3/.venv/bin/python /home/pi/V-XN-3.0/vex3/app.py --host ${VEX_HOST} --port ${VEX_PORT} --mode ${VEX_MODE} --state-dir ${VEX_STATE_DIR}
+Restart=on-failure
+RestartSec=3
+StartLimitBurst=5
+StartLimitIntervalSec=60
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

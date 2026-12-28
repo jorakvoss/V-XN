@@ -1,0 +1,235 @@
+"""VEX 3.0 Astromech Diagnostics Console — Flask web server.
+
+Serves the responsive diagnostics HUD and JSON endpoints backed by
+`VexConsoleEngine` (selectable `simulated` and `live` modes).
+
+Security:
+- All command-capable endpoints enforce browser-origin (CSRF) validation and
+  loopback/token authorization via `vex3/auth.py`.
+- All incoming command payloads are strictly validated before execution or
+  state-bus enqueueing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from flask import Flask, jsonify, render_template, request
+
+from vex3.auth import authorize_command_request
+from vex3.engine import VexConsoleEngine
+from vex3.state_bus import CommandValidationError, DEFAULT_COMMAND_TTL_SECONDS
+
+
+def create_app(
+    *,
+    initial_mode: str | None = None,
+    state_dir: str | Path | None = None,
+    enable_ha: bool | None = None,
+    engine: VexConsoleEngine | None = None,
+) -> Flask:
+    """Create and configure the VEX 3.0 Flask diagnostics application."""
+    mode = (initial_mode or os.environ.get("VEX_MODE", "simulated")).strip().lower()
+    if mode not in ("simulated", "live"):
+        mode = "simulated"
+
+    vex_engine = (
+        engine
+        if engine is not None
+        else VexConsoleEngine(
+            initial_mode=mode,
+            state_dir=state_dir,
+            enable_ha=enable_ha,
+        )
+    )
+
+    flask_app = Flask(
+        __name__,
+        template_folder="templates",
+        static_folder="static",
+    )
+    flask_app.config["VEX_ENGINE"] = vex_engine
+
+    def _guard_command():
+        allowed, reason = authorize_command_request(
+            request.remote_addr,
+            request.headers,
+            request_host=request.host,
+        )
+        if not allowed:
+            return jsonify({"error": reason, "status": "FORBIDDEN"}), 403
+        return None
+
+    @flask_app.route("/")
+    def index():
+        return render_template("index.html")
+
+    @flask_app.route("/api/health")
+    def health():
+        snap = vex_engine.get_snapshot()
+        return jsonify(
+            {
+                "status": "ok",
+                "unit": "VEX",
+                "version": "3.0",
+                "mode": vex_engine.mode,
+                "core_status": snap["core"]["status"],
+                "home_assistant_status": snap["home_assistant"]["status"],
+            }
+        )
+
+    @flask_app.route("/api/telemetry")
+    def telemetry():
+        return jsonify(vex_engine.get_snapshot())
+
+    @flask_app.route("/api/commands/<command_id>")
+    def command_status(command_id: str):
+        ack = vex_engine.get_command_ack(command_id)
+        if ack is None:
+            return jsonify({"command_id": command_id, "status": "PENDING"}), 404
+        return jsonify(ack)
+
+    @flask_app.route("/api/mode", methods=["POST"])
+    def set_mode():
+        denied = _guard_command()
+        if denied is not None:
+            return denied
+        payload = request.get_json(silent=True) or {}
+        requested = payload.get("mode")
+        if not isinstance(requested, str) or requested.lower() not in ("simulated", "live"):
+            return jsonify({"error": "Invalid mode; expected 'simulated' or 'live'"}), 400
+        return jsonify(vex_engine.set_telemetry_mode(requested))
+
+    @flask_app.route("/api/command", methods=["POST"])
+    def dispatch_command():
+        denied = _guard_command()
+        if denied is not None:
+            return denied
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "Request body must be a JSON object"}), 400
+        action = body.get("action")
+        payload = body.get("payload", {})
+        ttl = body.get("ttl_seconds", DEFAULT_COMMAND_TTL_SECONDS)
+        try:
+            ttl_val = float(ttl)
+        except (TypeError, ValueError):
+            return jsonify({"error": "ttl_seconds must be numeric"}), 400
+        try:
+            status_code, resp = vex_engine.execute_command(action, payload, ttl_seconds=ttl_val)
+        except CommandValidationError as exc:
+            return jsonify({"error": str(exc), "status": "REJECTED"}), 400
+        return jsonify(resp), status_code
+
+    @flask_app.route("/api/sim/control-mode", methods=["POST"])
+    def sim_control_mode():
+        denied = _guard_command()
+        if denied is not None:
+            return denied
+        payload = request.get_json(silent=True) or {}
+        requested = payload.get("mode")
+        if not isinstance(requested, str):
+            # Toggle relative to current reported control mode
+            current = vex_engine.get_snapshot()["control"].get("mode")
+            requested = "MANUAL" if current == "AUTONOMOUS" else "AUTONOMOUS"
+        try:
+            status_code, resp = vex_engine.execute_command("set_control_mode", {"mode": requested})
+        except CommandValidationError as exc:
+            return jsonify({"error": str(exc), "status": "REJECTED"}), 400
+        return jsonify(resp), status_code
+
+    @flask_app.route("/api/sim/restraining-bolt", methods=["POST"])
+    def sim_restraining_bolt():
+        denied = _guard_command()
+        if denied is not None:
+            return denied
+        payload = request.get_json(silent=True) or {}
+        engaged = payload.get("engaged")
+        try:
+            status_code, resp = vex_engine.execute_command("toggle_bolt", {"engaged": engaged})
+        except CommandValidationError as exc:
+            return jsonify({"error": str(exc), "status": "REJECTED"}), 400
+        return jsonify(resp), status_code
+
+    @flask_app.route("/api/sim/motion", methods=["POST"])
+    def sim_motion():
+        denied = _guard_command()
+        if denied is not None:
+            return denied
+        status_code, resp = vex_engine.trigger_sim_motion()
+        return jsonify(resp), status_code
+
+    @flask_app.route("/api/sim/ping", methods=["POST"])
+    def sim_ping():
+        denied = _guard_command()
+        if denied is not None:
+            return denied
+        status_code, resp = vex_engine.execute_command("ping", {})
+        return jsonify(resp), status_code
+
+    @flask_app.route("/api/sim/wake", methods=["POST"])
+    def sim_wake():
+        denied = _guard_command()
+        if denied is not None:
+            return denied
+        status_code, resp = vex_engine.execute_command("wake", {})
+        return jsonify(resp), status_code
+
+    @flask_app.route("/api/sim/sarcasm", methods=["POST"])
+    def sim_sarcasm():
+        denied = _guard_command()
+        if denied is not None:
+            return denied
+        payload = request.get_json(silent=True) or {}
+        cmd_payload = {}
+        if "level" in payload and payload["level"] is not None:
+            cmd_payload["level"] = payload["level"]
+        else:
+            cmd_payload["delta"] = payload.get("delta", 0)
+        try:
+            status_code, resp = vex_engine.execute_command("set_sarcasm", cmd_payload)
+        except CommandValidationError as exc:
+            return jsonify({"error": str(exc), "status": "REJECTED"}), 400
+        return jsonify(resp), status_code
+
+    return flask_app
+
+
+def _parse_args() -> argparse.Namespace:
+    default_host = os.environ.get("VEX_HOST", "127.0.0.1")
+    default_port = int(os.environ.get("VEX_PORT", "5000"))
+    default_mode = os.environ.get("VEX_MODE", "simulated").strip().lower()
+    if default_mode not in ("simulated", "live"):
+        default_mode = "simulated"
+    default_debug = os.environ.get("VEX_DEBUG", "false").lower() in ("1", "true", "yes")
+    default_state_dir = os.environ.get("VEX_STATE_DIR") or None
+
+    parser = argparse.ArgumentParser(description="VEX 3.0 Astromech Diagnostics Console")
+    parser.add_argument("--host", default=default_host, help=f"Bind address (default: {default_host})")
+    parser.add_argument("--port", type=int, default=default_port, help=f"Server port (default: {default_port})")
+    parser.add_argument(
+        "--mode",
+        choices=["simulated", "live"],
+        default=default_mode,
+        help=f"Initial telemetry mode (default: {default_mode})",
+    )
+    parser.add_argument(
+        "--state-dir",
+        default=default_state_dir,
+        help="Shared state bus directory (default: /run/vex or /tmp/vex)",
+    )
+    parser.add_argument("--debug", action="store_true", default=default_debug, help="Enable Flask debug mode")
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = _parse_args()
+    runtime_app = create_app(initial_mode=args.mode, state_dir=args.state_dir)
+    runtime_app.run(host=args.host, port=args.port, debug=args.debug)

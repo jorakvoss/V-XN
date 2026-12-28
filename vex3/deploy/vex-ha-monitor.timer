@@ -1,0 +1,15 @@
+# Optional systemd timer refreshing vex2/ha_monitor/status.json every 60 seconds.
+# Install to /etc/systemd/system/vex-ha-monitor.timer and enable with:
+#   sudo systemctl enable --now vex-ha-monitor.timer
+
+[Unit]
+Description=Run VEX Read-Only Home Assistant Collector every minute
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

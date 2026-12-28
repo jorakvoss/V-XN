@@ -1,0 +1,36 @@
+# VEX 3.0 Core Runtime — Native 480x320 SPI Faceplate, Touch & ESP32 Motion Owner
+# Target: Raspberry Pi 5 (4GB RAM), Debian 13 (Trixie)
+#
+# Sole hardware owner of:
+#   - /dev/fb1 (480x320 SPI astromech faceplate)
+#   - /dev/input/event* (ADS7846 resistive touchscreen)
+#   - /dev/serial/by-id/usb-Silicon_Labs_CP2102_* (ESP32 PIR motion sensor)
+#
+# Install to /etc/systemd/system/vex-core.service and replace `pi` / paths as needed.
+
+[Unit]
+Description=VEX 3.0 Core Runtime (SPI Faceplate, Touch & Serial Motion)
+After=local-fs.target systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+SupplementaryGroups=dialout input video
+WorkingDirectory=/home/pi/V-XN-3.0
+Environment="PYTHONUNBUFFERED=1"
+Environment="VEX_STATE_DIR=/run/vex"
+RuntimeDirectory=vex
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0027
+ExecStart=/usr/bin/python3 /home/pi/V-XN-3.0/vex2/vex2.py
+Restart=on-failure
+RestartSec=3
+StartLimitBurst=5
+StartLimitIntervalSec=60
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

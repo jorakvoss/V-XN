@@ -1,0 +1,20 @@
+# Optional systemd oneshot unit for existing V-XN Home Assistant read-only snapshot collector.
+# If your Vex 2.0 installation already runs vex2/ha_monitor/monitor.py via cron or an
+# existing systemd timer, keep using that or point it at your Vex 3.0 directory.
+#
+# Expects read-only HA token at ~/.config/vex/ha_token (permissions 0600).
+# Install to /etc/systemd/system/vex-ha-monitor.service alongside vex-ha-monitor.timer.
+
+[Unit]
+Description=VEX Read-Only Home Assistant Status Collector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=pi
+Group=pi
+WorkingDirectory=/home/pi/V-XN-3.0/vex2/ha_monitor
+ExecStart=/usr/bin/python3 /home/pi/V-XN-3.0/vex2/ha_monitor/monitor.py
+NoNewPrivileges=true
+PrivateTmp=true

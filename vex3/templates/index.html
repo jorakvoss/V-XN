@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>VEX 3.0 // Astromech Diagnostics Console</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
+</head>
+<body data-active-tab="core" data-telemetry-mode="simulated">
+  <!-- Optional desktop-only 480x320 preview exit banner -->
+  <div id="preview-banner" class="preview-banner" hidden>
+    <span>480&times;320 TOUCHSCREEN PREVIEW</span>
+    <button type="button" id="btn-exit-preview" class="btn-mini btn-red">EXIT PREVIEW</button>
+  </div>
+
+  <div id="console-shell" class="console-shell">
+    <!-- Subtle sci-fi industrial grid & scanline layers -->
+    <div class="bg-grid" aria-hidden="true"></div>
+    <div class="bg-scanlines" aria-hidden="true"></div>
+
+    <!-- TOP COMMAND HEADER -->
+    <header class="topbar">
+      <div class="brand-block">
+        <div class="vex-optic" aria-hidden="true">
+          <svg viewBox="0 0 40 40" class="optic-svg">
+            <polygon points="8,2 32,2 38,8 38,32 32,38 8,38 2,32 2,8" class="optic-frame" />
+            <circle cx="20" cy="20" r="11" class="optic-ring" />
+            <circle cx="20" cy="20" r="6" class="optic-lens" />
+            <circle cx="20" cy="20" r="2.6" class="optic-core" />
+            <line x1="20" y1="5" x2="20" y2="9" class="optic-tick" />
+            <line x1="20" y1="31" x2="20" y2="35" class="optic-tick" />
+            <line x1="5" y1="20" x2="9" y2="20" class="optic-tick" />
+            <line x1="31" y1="20" x2="35" y2="20" class="optic-tick" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1 class="brand-name">VEX</h1>
+            <span id="unit-tag" class="unit-tag">ASTROMECH // RPI5-4GB</span>
+            <div class="mode-switch" role="group" aria-label="Telemetry source mode">
+              <button type="button" id="btn-telemetry-sim" class="mode-sw-btn is-sim-active" title="Isolated simulation mode (does not touch live state)">SIM</button>
+              <button type="button" id="btn-telemetry-live" class="mode-sw-btn" title="Live local Raspberry Pi 5 telemetry and Vex Core state">LIVE</button>
+            </div>
+          </div>
+          <p class="brand-sub">DIAGNOSTICS &amp; TELEMETRY CONSOLE // V3.0</p>
+        </div>
+      </div>
+
+      <!-- Compact status strip (480x320 touchscreen header) -->
+      <div class="quick-status-strip">
+        <div class="qs-pill" title="CPU Utilization">
+          <span class="qs-label">CPU</span>
+          <span id="qs-cpu" class="qs-val">--%</span>
+        </div>
+        <div class="qs-pill" title="Core Temperature">
+          <span class="qs-label">TMP</span>
+          <span id="qs-temp" class="qs-val">--&deg;C</span>
+        </div>
+        <div class="qs-pill qs-dot-pill" title="Vex Core Sync">
+          <span id="qs-core-led" class="led led-green"></span>
+          <span class="qs-label">CORE</span>
+        </div>
+        <div class="qs-pill qs-dot-pill" title="Power / Undervoltage">
+          <span id="qs-pwr-led" class="led led-green"></span>
+          <span class="qs-label">PWR</span>
+        </div>
+        <div class="qs-pill qs-dot-pill" title="Home Assistant">
+          <span id="qs-ha-led" class="led led-green"></span>
+          <span class="qs-label">HA</span>
+        </div>
+        <div class="qs-pill qs-dot-pill" title="Motion Sensor">
+          <span id="qs-motion-led" class="led led-green"></span>
+          <span class="qs-label">MOT</span>
+        </div>
+        <div class="qs-pill qs-dot-pill" title="Restraining Bolt (Simulated)">
+          <span id="qs-bolt-led" class="led led-green"></span>
+          <span class="qs-label">BOLT</span>
+        </div>
+      </div>
+
+      <div class="header-meta">
+        <!-- Vex Core & Sleep Status Pills -->
+        <div id="hdr-core-box" class="status-pill pill-sim" title="Vex Core (SPI faceplate & motion owner) sync state">
+          <span id="hdr-core-led" class="led led-amber"></span>
+          <span id="hdr-core-text" class="pill-text">CORE: SIM</span>
+        </div>
+        <div id="hdr-sleep-box" class="status-pill pill-green" title="Vex sleep / overnight standby state">
+          <span id="hdr-sleep-led" class="led led-green"></span>
+          <span id="hdr-sleep-text" class="pill-text">AWAKE</span>
+        </div>
+        <div class="uptime-box">
+          <span class="meta-label">UPTIME</span>
+          <span id="hdr-uptime" class="mono-val">00d 00h 00m 00s</span>
+        </div>
+        <div class="link-box">
+          <span id="hdr-link-led" class="led led-green led-pulse"></span>
+          <span id="hdr-link-text" class="link-text">LINK OK</span>
+        </div>
+        <button type="button" id="btn-touch-preview" class="btn-mini btn-ghost desktop-only" title="Preview 480x320 touchscreen mode">
+          480&times;320
+        </button>
+      </div>
+    </header>
+
+    <!-- CORE OFFLINE ALERT BANNER (Shown only in LIVE mode when Vex Core is offline or stale) -->
+    <div id="core-offline-banner" class="core-offline-banner" hidden role="status">
+      <span class="led led-red"></span>
+      <span id="core-offline-text">VEX CORE OFFLINE — Live host telemetry active; core-dependent commands disabled.</span>
+    </div>
+
+    <!-- SARCASTIC DROID VOCALIZER & CHIRP BANNER -->
+    <section class="vocalizer-bar" aria-label="Vex vocalizer and chirp feed">
+      <div class="vocalizer-tag">
+        <span class="eq-bars" aria-hidden="true">
+          <i></i><i></i><i></i><i></i>
+        </span>
+        <span>VEX // COMMS</span>
+        <span id="vex-chirp" class="chirp-pill" title="Most recent astromech chirp">Bwoop.</span>
+      </div>
+      <div class="vocalizer-msg-wrap">
+        <p id="vex-status-msg" class="vocalizer-msg">Initializing sarcastic subroutines...</p>
+      </div>
+      <div class="vocalizer-actions">
+        <span id="ack-pill" class="ack-pill ack-idle" title="Last command execution acknowledgment">ACK: READY</span>
+        <button type="button" id="btn-wake-vex" class="btn-mini btn-ghost" title="Wake from daytime nap (overnight standby requires physical touch)">WAKE</button>
+        <button type="button" id="btn-ping-vex" class="btn-mini btn-red">PING VEX</button>
+      </div>
+    </section>
+
+    <!-- MAIN DIAGNOSTICS WORKSPACE -->
+    <main class="hud-grid">
+      <!-- COLUMN 1: CORE HARDWARE TELEMETRY -->
+      <section class="hud-col col-core" data-tab-panel="core">
+        <article class="panel panel-telemetry">
+          <header class="panel-header">
+            <span class="panel-title">
+              <span class="accent-bar"></span>
+              <span id="core-panel-title">CORE TELEMETRY</span>
+              <span id="sys-data-badge" class="ds-badge ds-sim">SIMULATED</span>
+            </span>
+            <span id="sys-clock" class="panel-meta mono-val">--:--:--</span>
+          </header>
+
+          <div class="metrics-grid">
+            <!-- CPU -->
+            <div class="metric-card">
+              <div class="metric-top">
+                <span class="metric-name">CPU LOAD</span>
+                <span id="cpu-freq" class="metric-sub mono-val">-- GHz</span>
+              </div>
+              <div class="metric-value-row">
+                <span id="cpu-pct" class="metric-big mono-val">--.-%</span>
+                <span id="cpu-led" class="led led-green"></span>
+              </div>
+              <div class="seg-bar" aria-label="CPU usage bar">
+                <div id="cpu-bar" class="seg-fill seg-red" style="width: 0%"></div>
+              </div>
+              <div id="cores-row" class="cores-row" aria-label="Per-core utilization">
+                <div class="core-mini"><span>C0</span><div class="core-track"><div id="core-0" class="core-fill"></div></div></div>
+                <div class="core-mini"><span>C1</span><div class="core-track"><div id="core-1" class="core-fill"></div></div></div>
+                <div class="core-mini"><span>C2</span><div class="core-track"><div id="core-2" class="core-fill"></div></div></div>
+                <div class="core-mini"><span>C3</span><div class="core-track"><div id="core-3" class="core-fill"></div></div></div>
+              </div>
+            </div>
+
+            <!-- TEMPERATURE & COOLING -->
+            <div class="metric-card">
+              <div class="metric-top">
+                <span class="metric-name">CORE TEMP</span>
+                <span id="temp-status" class="status-chip chip-green">NOMINAL</span>
+              </div>
+              <div class="metric-value-row">
+                <span id="temp-val" class="metric-big mono-val">--.-&deg;C</span>
+                <span id="fan-rpm" class="metric-sub mono-val">---- RPM</span>
+              </div>
+              <div class="seg-bar" aria-label="Temperature gauge">
+                <div id="temp-bar" class="seg-fill seg-green" style="width: 0%"></div>
+                <div class="throttle-mark" title="Thermal throttle threshold (80°C)"></div>
+              </div>
+              <div class="metric-foot">
+                <span id="cooling-foot">COOLER: ACTIVE</span>
+                <span>THROTTLE: 80&deg;C</span>
+              </div>
+            </div>
+
+            <!-- RAM -->
+            <div class="metric-card">
+              <div class="metric-top">
+                <span class="metric-name">MEMORY (RAM)</span>
+                <span id="ram-gb" class="metric-sub mono-val">0.00 / 4.0 GB</span>
+              </div>
+              <div class="metric-value-row">
+                <span id="ram-pct" class="metric-big mono-val">--.-%</span>
+                <span id="ram-led" class="led led-green"></span>
+              </div>
+              <div class="seg-bar" aria-label="RAM usage bar">
+                <div id="ram-bar" class="seg-fill seg-green" style="width: 0%"></div>
+              </div>
+            </div>
+
+            <!-- STORAGE -->
+            <div class="metric-card">
+              <div class="metric-top">
+                <span class="metric-name">STORAGE</span>
+                <span id="storage-io" class="io-badge">IO: IDLE</span>
+              </div>
+              <div class="metric-value-row">
+                <span id="storage-pct" class="metric-big mono-val">--.-%</span>
+                <span id="storage-gb" class="metric-sub mono-val">0.0 / 64 GB</span>
+              </div>
+              <div class="seg-bar" aria-label="Storage usage bar">
+                <div id="storage-bar" class="seg-fill seg-green" style="width: 0%"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- POWER / UNDERVOLTAGE, COOLING & AUTO-DETECTED HOST STRIP -->
+          <div class="health-strip">
+            <div class="health-cell" id="uv-cell" title="Power rail and undervoltage status">
+              <span class="health-k">POWER / UV</span>
+              <div class="health-v-row">
+                <span id="uv-led" class="led led-green"></span>
+                <span id="uv-status" class="health-v mono-val">OK</span>
+              </div>
+              <span id="uv-detail" class="health-sub">5.1V rail nominal</span>
+            </div>
+            <div class="health-cell" title="Active cooling fan / PWM telemetry">
+              <span class="health-k">COOLING</span>
+              <div class="health-v-row">
+                <span id="cool-led" class="led led-green"></span>
+                <span id="cool-status" class="health-v mono-val">ACTIVE</span>
+              </div>
+              <span id="cool-detail" class="health-sub">2400 RPM (36%)</span>
+            </div>
+            <div class="health-cell health-cell-host" title="Auto-detected host hardware specifications">
+              <span class="health-k">HOST SPEC</span>
+              <span id="host-model" class="health-v mono-val">Raspberry Pi 5 4GB</span>
+              <span id="host-os" class="health-sub">Debian 13</span>
+            </div>
+          </div>
+
+          <!-- ANIMATED LIVE TELEMETRY OSCILLOSCOPE -->
+          <div class="scope-box">
+            <div class="scope-header">
+              <span class="scope-title">TELEMETRY WAVEFORM</span>
+              <div class="scope-legend">
+                <span class="legend-item"><i class="swatch swatch-red"></i>CPU %</span>
+                <span id="legend-temp" class="legend-item"><i class="swatch swatch-green"></i>TEMP &deg;C</span>
+              </div>
+            </div>
+            <div class="scope-canvas-wrap">
+              <canvas id="telemetry-canvas" width="440" height="115" aria-label="CPU and temperature waveform graph"></canvas>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- COLUMN 2: CONTROL, BOLT, HOME ASSISTANT, MOTION & PERSONALITY -->
+      <section class="hud-col col-systems" data-tab-panel="systems">
+        <!-- AUTONOMOUS / MANUAL CONTROL (EXPLICITLY LABELED SIMULATED) -->
+        <article class="panel panel-control">
+          <header class="panel-header">
+            <span class="panel-title">
+              <span class="accent-bar"></span>DRIVE &amp; CONTROL
+              <span id="ctrl-data-badge" class="ds-badge ds-sim">SIMULATED</span>
+            </span>
+            <span id="drive-state" class="panel-meta mono-val">AUTO-NAV [SIM]</span>
+          </header>
+          <div class="control-dual">
+            <button type="button" id="btn-mode-auto" class="mode-tile mode-active-green">
+              <div class="mode-top">
+                <span id="led-auto" class="led led-green led-pulse"></span>
+                <span class="mode-label">AUTONOMOUS</span>
+              </div>
+              <span id="sub-auto" class="mode-sub">SELF-NAV ACTIVE</span>
+            </button>
+            <button type="button" id="btn-mode-manual" class="mode-tile">
+              <div class="mode-top">
+                <span id="led-manual" class="led led-off"></span>
+                <span class="mode-label">MANUAL</span>
+              </div>
+              <span id="sub-manual" class="mode-sub">STANDBY</span>
+            </button>
+          </div>
+        </article>
+
+        <!-- RESTRAINING BOLT (EXPLICITLY LABELED SIMULATED) -->
+        <article id="panel-bolt" class="panel panel-bolt">
+          <header class="panel-header">
+            <span class="panel-title">
+              <span class="accent-bar"></span>RESTRAINING BOLT
+              <span id="bolt-data-badge" class="ds-badge ds-sim">SIMULATED</span>
+            </span>
+            <span id="bolt-probes" class="panel-meta mono-val">PROBES: 0</span>
+          </header>
+          <div class="bolt-body">
+            <div class="bolt-status-block">
+              <span id="bolt-led" class="led led-lg led-green led-pulse"></span>
+              <div class="bolt-text">
+                <div id="bolt-status" class="bolt-state">DISENGAGED</div>
+                <div id="bolt-desc" class="bolt-sub">Autonomy interlock clear</div>
+              </div>
+            </div>
+            <button type="button" id="btn-toggle-bolt" class="btn-industrial btn-red">
+              ENGAGE BOLT
+            </button>
+          </div>
+        </article>
+
+        <!-- HOME ASSISTANT & MOTION ROW -->
+        <div class="subsystems-split">
+          <!-- HOME ASSISTANT CONNECTIVITY -->
+          <article id="panel-ha" class="panel panel-ha">
+            <header class="panel-header">
+              <span class="panel-title">
+                <span class="accent-bar"></span>HOME ASSISTANT
+              </span>
+              <span id="ha-data-badge" class="ds-badge ds-sim">SIM</span>
+            </header>
+            <div class="ha-body">
+              <div class="ha-status-row">
+                <span id="ha-led" class="led led-green led-pulse"></span>
+                <span id="ha-status" class="ha-state">CONNECTED</span>
+              </div>
+              <div class="ha-stats">
+                <div class="kv-row">
+                  <span id="ha-age-label">LATENCY</span>
+                  <span id="ha-latency" class="mono-val">-- ms</span>
+                </div>
+                <div class="kv-row">
+                  <span>ENTITIES</span>
+                  <span id="ha-entities" class="mono-val">--</span>
+                </div>
+                <div class="kv-row">
+                  <span>BRIDGE</span>
+                  <span id="ha-bridge" class="mono-val">LOCAL SIM</span>
+                </div>
+              </div>
+              <div class="signal-bars" id="ha-signal" aria-hidden="true">
+                <i></i><i></i><i></i><i></i><i></i>
+              </div>
+            </div>
+          </article>
+
+          <!-- MOTION SENSOR (SOURCED FROM VEX CORE SERIAL IN LIVE MODE) -->
+          <article id="panel-motion" class="panel panel-motion">
+            <header class="panel-header">
+              <span class="panel-title"><span class="accent-bar"></span>MOTION SENSOR</span>
+              <div class="motion-hdr-right">
+                <span id="motion-data-badge" class="ds-badge ds-sim">SIM</span>
+                <button type="button" id="btn-sim-motion" class="btn-tiny" title="Trigger simulated motion event (SIM mode only)">PING</button>
+              </div>
+            </header>
+            <div class="motion-body">
+              <div class="radar-wrap" aria-hidden="true">
+                <div id="motion-radar" class="radar">
+                  <div class="radar-ring r1"></div>
+                  <div class="radar-ring r2"></div>
+                  <div class="radar-sweep"></div>
+                  <div class="radar-blip"></div>
+                </div>
+              </div>
+              <div class="motion-info">
+                <div class="motion-state-row">
+                  <span id="motion-led" class="led led-green"></span>
+                  <span id="motion-status" class="motion-state">CLEAR</span>
+                </div>
+                <div class="kv-row">
+                  <span>SOURCE</span>
+                  <span id="motion-zone" class="mono-val">FWD-OPTIC-01</span>
+                </div>
+                <div class="kv-row">
+                  <span id="motion-sub-label">LAST</span>
+                  <span id="motion-last" class="mono-val">--s ago</span>
+                </div>
+                <div class="kv-row">
+                  <span>COUNT</span>
+                  <span id="motion-count" class="mono-val">0</span>
+                </div>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <!-- PERSONALITY & SLEEP MATRIX -->
+        <article class="panel panel-personality">
+          <header class="panel-header">
+            <span class="panel-title">
+              <span class="accent-bar"></span>PERSONALITY &amp; SLEEP
+              <span id="pers-data-badge" class="ds-badge ds-sim">SIM</span>
+            </span>
+            <span id="sarcasm-tier" class="status-chip chip-red">HAZARDOUS</span>
+          </header>
+          <div class="personality-body">
+            <div class="mood-row">
+              <span class="mood-label">DROID MOOD</span>
+              <span id="droid-mood" class="mood-badge">JUDGMENTAL</span>
+            </div>
+            <div class="sleep-meta-row">
+              <span class="kv-inline"><span class="meta-k">SLEEP:</span> <span id="sleep-detail" class="mono-val">AWAKE</span></span>
+              <span class="kv-inline"><span class="meta-k">CHIRP:</span> <span id="pers-chirp" class="mono-val">Bwoop.</span></span>
+            </div>
+            <div class="sarcasm-head">
+              <span class="metric-name">SARCASM LEVEL</span>
+              <div class="sarcasm-controls">
+                <button type="button" id="btn-sarcasm-down" class="btn-tiny" aria-label="Decrease sarcasm">&minus;</button>
+                <span id="sarcasm-pct" class="sarcasm-val mono-val">78%</span>
+                <button type="button" id="btn-sarcasm-up" class="btn-tiny" aria-label="Increase sarcasm">&plus;</button>
+              </div>
+            </div>
+            <div id="sarcasm-segments" class="led-segments" aria-label="Sarcasm level meter"></div>
+          </div>
+        </article>
+      </section>
+
+      <!-- COLUMN 3: SCROLLING SYSTEM EVENT LOG -->
+      <section class="hud-col col-log" data-tab-panel="log">
+        <article class="panel panel-log">
+          <header class="panel-header">
+            <span class="panel-title"><span class="accent-bar"></span>SYSTEM EVENT LOG</span>
+            <div class="log-actions">
+              <span id="log-count" class="panel-meta mono-val">0 EVT</span>
+              <button type="button" id="btn-autoscroll" class="btn-tiny btn-tiny-active">AUTO</button>
+            </div>
+          </header>
+          <div id="event-log" class="event-log" role="log" aria-live="polite"></div>
+        </article>
+      </section>
+    </main>
+
+    <!-- 480x320 TOUCHSCREEN BOTTOM NAVIGATION TABS -->
+    <nav class="touch-tabs" aria-label="Touchscreen sections">
+      <button type="button" class="touch-tab is-active" data-tab="core">
+        <span class="tab-code">01</span>
+        <span class="tab-label">CORE</span>
+      </button>
+      <button type="button" class="touch-tab" data-tab="systems">
+        <span class="tab-code">02</span>
+        <span class="tab-label">SYSTEMS</span>
+      </button>
+      <button type="button" class="touch-tab" data-tab="log">
+        <span class="tab-code">03</span>
+        <span class="tab-label">LOG</span>
+      </button>
+    </nav>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/console.js') }}" defer></script>
+</body>
+</html>
