@@ -32,7 +32,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Iterable
 
 from vex3.ha_reader import is_privacy_excluded
 from vex3.personality_bridge import PersonalityBridge
@@ -42,6 +42,13 @@ MAX_QUESTION_CHARS = 200
 MAX_DISPLAY_CHARS = 280
 MAX_SPOKEN_CHARS = 260
 MAX_TRANSCRIPT_TURNS = 10
+MAX_DEVICE_LABEL_CHARS = 48
+MAX_REQUEST_ID_CHARS = 64
+
+DEFAULT_ECHO_GUARD_SECONDS = 8.0
+ECHO_MIN_WORDS = 4
+ECHO_MIN_SUBSTRING_CHARS = 18
+ECHO_OVERLAP_THRESHOLD = 0.75
 
 VALID_SOURCES = frozenset({"console_text", "voice_assist"})
 VALID_EXPRESSIONS = frozenset(
@@ -50,6 +57,8 @@ VALID_EXPRESSIONS = frozenset(
 
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
+_WAKE_PHRASE_RE = re.compile(r"\bhey[\s,]+vex\b", re.IGNORECASE)
+_ECHO_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 class ConversationValidationError(ValueError):
@@ -107,8 +116,58 @@ def format_spoken_text(display_text: str, max_chars: int = MAX_SPOKEN_CHARS) -> 
     spoken = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"\1 percent", spoken)
     spoken = re.sub(r"\bRPM\b", "R P M", spoken)
     spoken = re.sub(r"\bPi-hole\b", "Pi hole", spoken, flags=re.IGNORECASE)
+    # Never let Vex's own TTS utter his wake phrase and trigger an acoustic loop
+    spoken = _WAKE_PHRASE_RE.sub("Vex", spoken)
     spoken = _CTRL_CHARS_RE.sub(" ", spoken)
     return _truncate_clean(spoken, max_chars)
+
+
+def _normalize_echo_tokens(text: str) -> tuple[str, list[str]]:
+    tokens = _ECHO_TOKEN_RE.findall(str(text).lower())
+    meaningful = [tok for tok in tokens if len(tok) >= 3]
+    return " ".join(tokens), meaningful
+
+
+def is_probable_acoustic_echo(
+    incoming_text: str,
+    recent_spoken: Iterable[tuple[float, str]],
+    *,
+    now: float,
+    window_s: float = DEFAULT_ECHO_GUARD_SECONDS,
+) -> bool:
+    """Conservative acoustic echo detector for spoken voice input.
+
+    Designed to suppress Vex picking up his own recent TTS playback without
+    rejecting short or legitimate operator follow-up questions:
+    - Requires at least `ECHO_MIN_WORDS` (4) meaningful words in the incoming
+      transcript so concise follow-ups ("What about RAM?", "How is CPU?",
+      "Check temps", "Thanks Vex") are never falsely suppressed.
+    - Matches only within `window_s` seconds of a recent spoken utterance, and
+      requires either a >=18-char verbatim substring match or >=75% lexical
+      containment of incoming meaningful words inside Vex's recent reply.
+    """
+    if window_s <= 0:
+        return False
+    inc_norm, inc_words = _normalize_echo_tokens(incoming_text)
+    if len(inc_words) < ECHO_MIN_WORDS:
+        return False
+
+    for spoken_ts, spoken_text in recent_spoken:
+        age = now - float(spoken_ts)
+        if age < 0.0 or age > window_s:
+            continue
+        spk_norm, spk_words = _normalize_echo_tokens(spoken_text)
+        if not spk_norm:
+            continue
+        if len(inc_norm) >= ECHO_MIN_SUBSTRING_CHARS and inc_norm in spk_norm:
+            return True
+        spk_set = set(spk_words)
+        if not spk_set:
+            continue
+        matched = sum(1 for w in inc_words if w in spk_set)
+        if (matched / len(inc_words)) >= ECHO_OVERLAP_THRESHOLD:
+            return True
+    return False
 
 
 def build_conversation_context(snapshot: dict[str, Any] | None) -> dict[str, Any]:
@@ -918,6 +977,8 @@ class ConversationEngine:
         snapshot: dict[str, Any] | None = None,
         source: str = "console_text",
         speak_requested: bool = True,
+        request_id: str | None = None,
+        device_label: str | None = None,
     ) -> dict[str, Any]:
         """Process a typed or spoken question and return a unified conversation turn."""
         if source not in VALID_SOURCES:
@@ -927,8 +988,23 @@ class ConversationEngine:
         clean_q = sanitize_question(question)
         context = build_conversation_context(snapshot)
 
+        clean_req_id: str | None = None
+        if request_id is not None:
+            tmp_id = _MULTI_SPACE_RE.sub("", _CTRL_CHARS_RE.sub("", str(request_id))).strip()
+            if tmp_id:
+                clean_req_id = tmp_id[:MAX_REQUEST_ID_CHARS]
+
+        clean_device: str | None = None
+        if device_label is not None:
+            tmp_dev = _MULTI_SPACE_RE.sub(" ", _CTRL_CHARS_RE.sub(" ", str(device_label))).strip()
+            if tmp_dev:
+                clean_device = tmp_dev[:MAX_DEVICE_LABEL_CHARS]
+
         raw_reply = self.provider.generate(clean_q, context, self.personality)
-        display_text = _truncate_clean(raw_reply.display_text, MAX_DISPLAY_CHARS)
+        raw_display = raw_reply.display_text
+        if source == "voice_assist" and context["simulated"] and "simulat" not in raw_display.lower():
+            raw_display = f"{raw_display} (Console is in simulation mode; live hardware untouched.)"
+        display_text = _truncate_clean(raw_display, MAX_DISPLAY_CHARS)
         spoken_text = (
             format_spoken_text(raw_reply.spoken_text, MAX_SPOKEN_CHARS)
             if raw_reply.spoken_text
@@ -949,21 +1025,40 @@ class ConversationEngine:
         is_daytime_nap = sleep_state in ("DROWSY", "SLEEPING") and not is_overnight_standby
 
         if source == "voice_assist":
-            # Assist pipeline itself speaks `spoken_text`; never double-speak via announce!
+            # Assist pipeline owns TTS; NEVER invoke the vocalizer webhook for voice_assist.
             should_announce = False
-            speech_reason = "VOICE_PIPELINE_HANDLES_TTS"
+            if context["simulated"]:
+                should_return_assist_tts = False
+                speech_reason = "SIMULATION_MUTED"
+                spoken_text = ""
+            elif is_overnight_standby:
+                should_return_assist_tts = False
+                speech_reason = "OVERNIGHT_SILENT"
+                spoken_text = ""
+            else:
+                should_return_assist_tts = True
+                speech_reason = "VOICE_PIPELINE_HANDLES_TTS"
+            suppress_speech = not should_return_assist_tts
         elif context["simulated"]:
             should_announce = False
+            should_return_assist_tts = False
             speech_reason = "SIMULATION_MUTED"
+            suppress_speech = True
         elif is_overnight_standby:
             should_announce = False
+            should_return_assist_tts = False
             speech_reason = "OVERNIGHT_SILENT"
+            suppress_speech = True
         elif not speak_requested:
             should_announce = False
+            should_return_assist_tts = False
             speech_reason = "USER_MUTED"
+            suppress_speech = True
         else:
             should_announce = True
+            should_return_assist_tts = False
             speech_reason = "ALLOWED"
+            suppress_speech = False
 
         if is_overnight_standby:
             faceplate_policy = "DEFER_OVERNIGHT"
@@ -983,6 +1078,8 @@ class ConversationEngine:
                 "ts_ns": now_ns,
                 "timestamp": datetime.fromtimestamp(now_ns / 1_000_000_000).strftime("%H:%M:%S"),
                 "source": source,
+                "request_id": clean_req_id,
+                "device_label": clean_device,
                 "provider": raw_reply.provider_name or self.provider.name,
                 "intent": raw_reply.intent,
                 "question": clean_q,
@@ -995,6 +1092,8 @@ class ConversationEngine:
                 "speech_policy": {
                     "requested": bool(speak_requested),
                     "should_announce_via_vocalizer": should_announce,
+                    "should_return_assist_tts": should_return_assist_tts,
+                    "suppress_speech": suppress_speech,
                     "reason": speech_reason,
                     "queue_for_later": False,
                 },

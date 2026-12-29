@@ -1,0 +1,40 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to VEX Astromech Voice Ingress",
+        "description": "Configure verified HTTPS access to your Raspberry Pi 5 VEX 3.2 Voice Ingress listener. Credentials are stored outside Git in Home Assistant.",
+        "data": {
+          "base_url": "VEX Voice Ingress HTTPS URL (e.g., https://<pi-host>:5001)",
+          "voice_token": "Dedicated VEX Voice Token",
+          "ca_cert_path": "Local CA / Server Certificate Path (optional, e.g., /config/certs/vex-voice.crt)",
+          "timeout_seconds": "Request Timeout (seconds)",
+          "device_label": "Satellite Label (display only)"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure VEX Astromech Voice Ingress",
+        "description": "Update URL, certificate path, or rotate the dedicated voice token (leave token blank to keep existing).",
+        "data": {
+          "base_url": "VEX Voice Ingress HTTPS URL",
+          "voice_token": "Dedicated VEX Voice Token (leave blank to keep current)",
+          "ca_cert_path": "Local CA / Server Certificate Path (optional)",
+          "timeout_seconds": "Request Timeout (seconds)",
+          "device_label": "Satellite Label (display only)"
+        }
+      }
+    },
+    "error": {
+      "invalid_url": "URL must be a valid https:// address (HTTP is not allowed).",
+      "invalid_ca_cert": "Certificate file was not found or could not be loaded.",
+      "invalid_token": "Dedicated voice token must be at least 16 characters.",
+      "invalid_auth": "VEX rejected the voice token or Home Assistant source IP.",
+      "redirect_blocked": "Server attempted an HTTP redirect (blocked to protect credentials).",
+      "cannot_connect": "Unable to reach VEX over verified HTTPS. Check TLS certificate, firewall, and service status."
+    },
+    "abort": {
+      "already_configured": "This VEX Voice Ingress endpoint is already configured.",
+      "reconfigure_successful": "VEX Voice Ingress configuration updated."
+    }
+  }
+}

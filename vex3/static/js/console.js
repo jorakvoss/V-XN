@@ -165,7 +165,8 @@
     btnSarcasmDown: document.getElementById("btn-sarcasm-down"),
     btnSarcasmUp: document.getElementById("btn-sarcasm-up"),
 
-    // Conversation & Vocalizer (VEX 3.1)
+    // Conversation & Vocalizer (VEX 3.1 / 3.2)
+    convVoicePill: document.getElementById("conv-voice-pill"),
     convVocalizerPill: document.getElementById("conv-vocalizer-pill"),
     convTurnCount: document.getElementById("conv-turn-count"),
     convHistory: document.getElementById("conv-history"),
@@ -755,7 +756,8 @@
       dom.statusMsg.classList.add("msg-flash");
     }
 
-    // Conversation & Vocalizer status (VEX 3.1)
+    // Conversation, Voice Input & Vocalizer status (VEX 3.1 / 3.2)
+    renderVoiceIngressStatus(data.voice_input);
     renderVocalizerStatus(data.vocalizer, sleep, isLive);
     renderConversation(data.conversation);
 
@@ -865,6 +867,38 @@
         : "Speech output muted by operator");
   }
 
+  function renderVoiceIngressStatus(voiceInput) {
+    if (!dom.convVoicePill) return;
+    const vi = voiceInput || {};
+    const ing = vi.ingress || { enabled: false, state: "DISABLED", tls: true };
+    const ingState = String(ing.state || "DISABLED").toUpperCase();
+    const policy = String(vi.policy_state || "READY").toUpperCase();
+
+    if (ingState === "LISTENING") {
+      if (policy === "OVERNIGHT_SILENT") {
+        setDataBadge(dom.convVoicePill, "DISABLED", "VOICE: NIGHT");
+        dom.convVoicePill.title = "Voice ingress listening (overnight standby — speech suppressed)";
+      } else if (policy === "SIMULATED_MUTED") {
+        setDataBadge(dom.convVoicePill, "SIMULATED", "VOICE: SIM");
+        dom.convVoicePill.title = "Voice ingress listening (simulation mode — hardware & speech muted)";
+      } else {
+        setDataBadge(dom.convVoicePill, "LIVE", ing.tls ? "VOICE: TLS" : "VOICE: ON");
+        dom.convVoicePill.title = ing.tls
+          ? "Verified HTTPS Hey Vex voice ingress listening"
+          : "Hey Vex voice ingress listening";
+      }
+    } else if (ingState === "TLS_ERROR") {
+      setDataBadge(dom.convVoicePill, "UNAVAILABLE", "VOICE: TLS ERR");
+      dom.convVoicePill.title = ing.last_error || "Voice ingress TLS setup failed (plaintext fallback refused)";
+    } else if (ingState === "BIND_ERROR" || ingState === "CONFIG_ERROR") {
+      setDataBadge(dom.convVoicePill, "UNAVAILABLE", "VOICE: ERR");
+      dom.convVoicePill.title = ing.last_error || "Voice ingress configuration or bind error";
+    } else {
+      setDataBadge(dom.convVoicePill, "DISABLED", "VOICE: OFF");
+      dom.convVoicePill.title = ing.last_error || "Voice ingress disabled (console localhost-only)";
+    }
+  }
+
   function renderVocalizerStatus(vocalizer, sleep, isLive) {
     const voc = vocalizer || { enabled: false, default_speak_on: false, state: "DISABLED" };
     if (!state.speakUserTouched) {
@@ -928,7 +962,7 @@
     const fpParts = turns.map((t) => {
       const fpSt = t.faceplate_ack ? t.faceplate_ack.status : "";
       const spSt = t.speech ? t.speech.status : "";
-      return `${t.turn_id}|${fpSt}|${spSt}|${t.core_synced ? 1 : 0}`;
+      return `${t.turn_id}|${t.source || "console_text"}|${fpSt}|${spSt}|${t.core_synced ? 1 : 0}`;
     });
     const nextFingerprint = fpParts.join(";");
     if (nextFingerprint === state.renderedConvFingerprint) return;
@@ -945,20 +979,28 @@
 
     const frag = document.createDocumentFragment();
     turns.forEach((turn) => {
+      const isVoice = turn.source === "voice_assist";
       const card = document.createElement("div");
-      card.className = "conv-turn";
+      card.className = isVoice ? "conv-turn conv-turn-voice" : "conv-turn";
       card.dataset.turnId = turn.turn_id || "";
+      card.dataset.source = turn.source || "console_text";
 
-      // Operator Question row
+      // Operator Question row (clearly distinguishes VOICE vs TYPED)
       const qRow = document.createElement("div");
       qRow.className = "conv-q-row";
       const qRole = document.createElement("span");
       qRole.className = "conv-role conv-role-you";
       qRole.textContent = "YOU";
+      const qSrc = document.createElement("span");
+      qSrc.className = isVoice ? "conv-src-badge conv-src-voice" : "conv-src-badge conv-src-typed";
+      qSrc.textContent = isVoice ? "VOICE" : "TYPED";
+      qSrc.title = isVoice
+        ? `Spoken via ${turn.device_label || "Hey Vex Assist"}`
+        : "Typed in diagnostics console";
       const qText = document.createElement("span");
       qText.className = "conv-q-text";
       qText.textContent = turn.question || "";
-      qRow.append(qRole, qText);
+      qRow.append(qRole, qSrc, qText);
 
       // Vex Reply row
       const aRow = document.createElement("div");

@@ -223,11 +223,18 @@ vex2/ha_monitor/*.log
 vex2/ha_monitor/*token*
 vex2/ha_monitor/*secret*
 
-# Vex 3.1 local vocalizer config, secrets & runtime artifacts (never commit)
+# Vex 3.1 / 3.2 local vocalizer, voice ingress configs, TLS certs/keys & runtime artifacts (never commit)
 vocalizer.json
+voice_ingress.json
 *vocalizer_secret*
 *vocalizer_token*
+*voice_token*
 command_token
+*.crt
+*.key
+*.pem
+*.csr
+*.srl
 *.db
 *.sqlite
 *.sqlite3

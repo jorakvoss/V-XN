@@ -26,12 +26,15 @@ import uuid
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from vex3.conversation import (
     ConversationEngine,
     ConversationValidationError,
+    DEFAULT_ECHO_GUARD_SECONDS,
     MAX_TRANSCRIPT_TURNS,
+    is_probable_acoustic_echo,
+    sanitize_question,
 )
 from vex3.ha_reader import HomeAssistantReader
 from vex3.hardware import LiveHardwareReader
@@ -53,9 +56,12 @@ from vex3.state_bus import (
     validate_command_payload,
 )
 from vex3.vocalizer import RestrictedVocalizer
+from vex3.voice_ingress import VoiceIngressServer
 
 
 MAX_CONV_PER_MINUTE = 20
+MAX_VOICE_PER_MINUTE = 12
+DEFAULT_VOICE_DUPLICATE_SECONDS = 3.0
 
 
 SIM_HARDWARE_SPECS = {
@@ -94,10 +100,17 @@ class VexConsoleEngine:
         conversation_engine: ConversationEngine | None = None,
         vocalizer: RestrictedVocalizer | None = None,
         vocalizer_config_path: str | Path | None = None,
+        voice_ingress: VoiceIngressServer | None = None,
+        voice_ingress_config_path: str | Path | None = None,
         max_conv_per_minute: int = MAX_CONV_PER_MINUTE,
+        max_voice_per_minute: int = MAX_VOICE_PER_MINUTE,
+        echo_guard_seconds: float = DEFAULT_ECHO_GUARD_SECONDS,
+        voice_duplicate_seconds: float = DEFAULT_VOICE_DUPLICATE_SECONDS,
+        clock: Callable[[], float] | None = None,
         stale_seconds: float = DEFAULT_STALE_SECONDS,
     ) -> None:
         self._lock = threading.Lock()
+        self._clock: Callable[[], float] = clock or time.monotonic
         self._mode = "live" if str(initial_mode).strip().lower() == "live" else "simulated"
         self._stale_seconds = float(stale_seconds)
 
@@ -118,6 +131,30 @@ class VexConsoleEngine:
         self._max_conv_per_minute = max(1, int(max_conv_per_minute))
         self._conv_timestamps: deque[float] = deque()
         self._turn_meta: dict[str, dict[str, Any]] = {}
+
+        # ---------- VEX 3.2 Voice Input Policies (RAM-only, bounded) ----------
+        self._max_voice_per_minute = max(1, int(max_voice_per_minute))
+        self._echo_guard_seconds = max(0.0, float(echo_guard_seconds))
+        self._voice_duplicate_seconds = max(0.0, float(voice_duplicate_seconds))
+        self._voice_timestamps: deque[float] = deque()
+        self._seen_voice_request_ids: deque[str] = deque(maxlen=128)
+        self._seen_voice_request_set: set[str] = set()
+        self._recent_voice_questions: dict[str, float] = {}
+        self._recent_spoken: deque[tuple[float, str]] = deque(maxlen=8)
+        self._voice_turns_processed = 0
+        self._voice_echoes_suppressed = 0
+        self._voice_duplicates_suppressed = 0
+        self._voice_last_status = "IDLE"
+        self._voice_last_turn_id: str | None = None
+        self.voice_ingress = (
+            voice_ingress
+            if voice_ingress is not None
+            else VoiceIngressServer(
+                self.handle_voice_ask,
+                policy_state_provider=self.get_voice_policy_state,
+                config_path=voice_ingress_config_path,
+            )
+        )
 
         self._start_time = time.monotonic()
         self._base_uptime_seconds = (4 * 86400) + (11 * 3600) + (23 * 60) + 14
@@ -508,6 +545,31 @@ class VexConsoleEngine:
             "recent_turns": enriched,
         }
 
+    def _build_voice_input_block_locked(
+        self,
+        *,
+        simulated: bool,
+        overnight_standby: bool,
+    ) -> dict[str, Any]:
+        if simulated:
+            policy_state = "SIMULATED_MUTED"
+        elif overnight_standby:
+            policy_state = "OVERNIGHT_SILENT"
+        else:
+            policy_state = "READY"
+
+        return {
+            "policy_state": policy_state,
+            "last_status": self._voice_last_status,
+            "last_turn_id": self._voice_last_turn_id,
+            "turns_processed": self._voice_turns_processed,
+            "echoes_suppressed": self._voice_echoes_suppressed,
+            "duplicates_suppressed": self._voice_duplicates_suppressed,
+            "echo_guard_seconds": self._echo_guard_seconds,
+            "max_per_minute": self._max_voice_per_minute,
+            "ingress": self.voice_ingress.get_status(),
+        }
+
     def _build_sim_snapshot_locked(self) -> dict[str, Any]:
         now = time.monotonic()
         uptime_secs = int(self._base_uptime_seconds + (now - self._start_time))
@@ -668,6 +730,9 @@ class VexConsoleEngine:
                 "data_state": "SIMULATED",
             },
             "vocalizer": self.vocalizer.get_status(simulated=True, overnight_standby=False),
+            "voice_input": self._build_voice_input_block_locked(
+                simulated=True, overnight_standby=False
+            ),
             "conversation": self._build_conversation_block_locked(
                 core_status="SIMULATED", core_conv=None, simulated=True
             ),
@@ -946,6 +1011,10 @@ class VexConsoleEngine:
                 simulated=False,
                 overnight_standby=is_overnight_standby,
             ),
+            "voice_input": self._build_voice_input_block_locked(
+                simulated=False,
+                overnight_standby=is_overnight_standby,
+            ),
             "conversation": self._build_conversation_block_locked(
                 core_status=core_status,
                 core_conv=c_conv if isinstance(c_conv, dict) else None,
@@ -1197,7 +1266,12 @@ class VexConsoleEngine:
         except OSError:
             return None
 
-    # ---------- VEX 3.1 Conversation & Vocalizer API ----------
+    # ---------- VEX 3.1 / 3.2 Conversation, Voice Input & Vocalizer API ----------
+
+    def _record_recent_spoken_locked(self, spoken_text: str) -> None:
+        cleaned = str(spoken_text or "").strip()
+        if cleaned:
+            self._recent_spoken.append((self._clock(), cleaned))
 
     def ask_conversation(
         self,
@@ -1205,6 +1279,8 @@ class VexConsoleEngine:
         *,
         speak: bool = True,
         source: str = "console_text",
+        request_id: str | None = None,
+        device_label: str | None = None,
         wait_for_ack_s: float = 0.25,
     ) -> tuple[int, dict[str, Any]]:
         """Process a conversational question, sync faceplate if online, and optionally dispatch speech.
@@ -1215,7 +1291,7 @@ class VexConsoleEngine:
         - Never touches live state_bus or real speech endpoints in simulation mode.
         - Keeps conversational Q&A separate from routine system event log.
         """
-        now_mono = time.monotonic()
+        now_mono = self._clock()
         with self._lock:
             cutoff = now_mono - 60.0
             while self._conv_timestamps and self._conv_timestamps[0] < cutoff:
@@ -1236,10 +1312,12 @@ class VexConsoleEngine:
             snapshot=snap,
             source=source,
             speak_requested=bool(speak),
+            request_id=request_id,
+            device_label=device_label,
         )
 
         with self._lock:
-            self._conv_timestamps.append(time.monotonic())
+            self._conv_timestamps.append(self._clock())
 
         is_simulated = bool(snap["meta"].get("simulated", False))
         sleep_blk = snap.get("sleep", {})
@@ -1340,8 +1418,14 @@ class VexConsoleEngine:
             source=source,
         )
 
-        # 3. Persist correlated turn metadata in RAM (bounded)
+        # 3. Persist correlated turn metadata in RAM (bounded) & track recent spoken output
         with self._lock:
+            if (
+                source == "console_text"
+                and speech_rec.get("status") in ("QUEUED", "DISPATCHING", "ACCEPTED_BY_HA")
+                and turn.get("spoken_text")
+            ):
+                self._record_recent_spoken_locked(turn["spoken_text"])
             self._turn_meta[turn["turn_id"]] = {
                 "faceplate_ack": dict(faceplate_ack),
                 "speech": dict(speech_rec),
@@ -1372,6 +1456,202 @@ class VexConsoleEngine:
             },
         )
 
+    def handle_voice_ask(
+        self,
+        question: str,
+        *,
+        request_id: str | None = None,
+        device_label: str | None = None,
+        wait_for_ack_s: float = 0.25,
+    ) -> tuple[int, dict[str, Any]]:
+        """Process a spoken 'Hey Vex' query routed from Home Assistant's Assist pipeline.
+
+        Guarantees:
+        - Uses the exact same ConversationEngine, telemetry context, RAM transcript,
+          and non-blocking SPI faceplate synchronization as typed console queries.
+        - Never invokes the outbound vocalizer webhook (originating Assist pipeline
+          handles single TTS playback; prevents duplicate announcements).
+        - Enforces strict silence overnight (00:00–07:00 ET) and in simulation mode
+          (`suppress_speech=True`, `spoken_text=""`, never queued for later).
+        - Applies conservative acoustic echo suppression and request deduplication
+          without rejecting short/legitimate follow-up questions.
+        """
+        clean_q = sanitize_question(question)
+        clean_req_id: str | None = None
+        if request_id is not None:
+            tmp_id = "".join(str(request_id).split()).strip()
+            if tmp_id:
+                clean_req_id = tmp_id[:64]
+
+        now_mono = self._clock()
+        q_norm = " ".join(clean_q.lower().split())
+
+        with self._lock:
+            # Prune expired timestamps & dedupe entries
+            cutoff_min = now_mono - 60.0
+            while self._voice_timestamps and self._voice_timestamps[0] < cutoff_min:
+                self._voice_timestamps.popleft()
+            expired_q = [k for k, exp in self._recent_voice_questions.items() if now_mono >= exp]
+            for k in expired_q:
+                del self._recent_voice_questions[k]
+
+            # 1. Exact request_id replay deduplication
+            if clean_req_id and clean_req_id in self._seen_voice_request_set:
+                self._voice_duplicates_suppressed += 1
+                self._voice_last_status = "DUPLICATE_SUPPRESSED"
+                return (
+                    200,
+                    {
+                        "status": "DUPLICATE_SUPPRESSED",
+                        "request_id": clean_req_id,
+                        "source": "voice_assist",
+                        "spoken_text": "",
+                        "display_text": "",
+                        "suppress_speech": True,
+                        "speech_reason": "DUPLICATE_SUPPRESSED",
+                        "detail": "Duplicate voice request_id suppressed",
+                    },
+                )
+
+            # 2. Dedicated voice rate limit
+            if len(self._voice_timestamps) >= self._max_voice_per_minute:
+                self._voice_last_status = "RATE_LIMITED"
+                return (
+                    429,
+                    {
+                        "status": "RATE_LIMITED",
+                        "request_id": clean_req_id,
+                        "source": "voice_assist",
+                        "spoken_text": "",
+                        "display_text": "",
+                        "suppress_speech": True,
+                        "speech_reason": "RATE_LIMITED",
+                        "error": f"Voice rate limit reached ({self._max_voice_per_minute}/min)",
+                    },
+                )
+
+            # 3. Conservative acoustic echo suppression against Vex's recent spoken replies
+            if is_probable_acoustic_echo(
+                clean_q,
+                self._recent_spoken,
+                now=now_mono,
+                window_s=self._echo_guard_seconds,
+            ):
+                if clean_req_id:
+                    if len(self._seen_voice_request_ids) >= 128:
+                        old_id = self._seen_voice_request_ids.popleft()
+                        self._seen_voice_request_set.discard(old_id)
+                    self._seen_voice_request_ids.append(clean_req_id)
+                    self._seen_voice_request_set.add(clean_req_id)
+                self._voice_echoes_suppressed += 1
+                self._voice_last_status = "ECHO_SUPPRESSED"
+                return (
+                    200,
+                    {
+                        "status": "ECHO_SUPPRESSED",
+                        "request_id": clean_req_id,
+                        "source": "voice_assist",
+                        "spoken_text": "",
+                        "display_text": "",
+                        "suppress_speech": True,
+                        "speech_reason": "ECHO_SUPPRESSED",
+                        "detail": "Probable acoustic echo of Vex's recent speech suppressed",
+                    },
+                )
+
+            # 4. Short double-trigger duplicate-question guard (e.g. accidental double STT fire)
+            if self._voice_duplicate_seconds > 0 and q_norm in self._recent_voice_questions:
+                self._voice_duplicates_suppressed += 1
+                self._voice_last_status = "DUPLICATE_SUPPRESSED"
+                return (
+                    200,
+                    {
+                        "status": "DUPLICATE_SUPPRESSED",
+                        "request_id": clean_req_id,
+                        "source": "voice_assist",
+                        "spoken_text": "",
+                        "display_text": "",
+                        "suppress_speech": True,
+                        "speech_reason": "DUPLICATE_SUPPRESSED",
+                        "detail": "Identical spoken question recently processed; duplicate suppressed",
+                    },
+                )
+
+            # Reserve dedupe + rate-limit slots before invoking shared conversation flow
+            if clean_req_id:
+                if len(self._seen_voice_request_ids) >= 128:
+                    old_id = self._seen_voice_request_ids.popleft()
+                    self._seen_voice_request_set.discard(old_id)
+                self._seen_voice_request_ids.append(clean_req_id)
+                self._seen_voice_request_set.add(clean_req_id)
+            if self._voice_duplicate_seconds > 0:
+                self._recent_voice_questions[q_norm] = now_mono + self._voice_duplicate_seconds
+            self._voice_timestamps.append(now_mono)
+
+        # Delegate to shared ask_conversation (source="voice_assist", speak=False -> zero webhook call!)
+        code, resp = self.ask_conversation(
+            clean_q,
+            speak=False,
+            source="voice_assist",
+            request_id=clean_req_id,
+            device_label=device_label,
+            wait_for_ack_s=wait_for_ack_s,
+        )
+        if code != 200:
+            return (
+                code,
+                {
+                    "status": resp.get("status", "ERROR"),
+                    "request_id": clean_req_id,
+                    "source": "voice_assist",
+                    "spoken_text": "",
+                    "display_text": "",
+                    "suppress_speech": True,
+                    "error": resp.get("error", "Conversation request rejected"),
+                },
+            )
+
+        turn = resp["turn"]
+        policy = turn.get("speech_policy", {})
+        suppress_speech = bool(policy.get("suppress_speech", True))
+        speech_reason = str(policy.get("reason", "VOICE_PIPELINE_HANDLES_TTS"))
+        spoken_text = "" if suppress_speech else str(turn.get("spoken_text", ""))
+
+        if speech_reason == "OVERNIGHT_SILENT":
+            top_status = "OVERNIGHT_SILENT"
+        elif speech_reason == "SIMULATION_MUTED":
+            top_status = "SIMULATION_MUTED"
+        else:
+            top_status = "OK"
+
+        with self._lock:
+            self._voice_turns_processed += 1
+            self._voice_last_status = top_status
+            self._voice_last_turn_id = turn["turn_id"]
+            if not suppress_speech and spoken_text:
+                self._record_recent_spoken_locked(spoken_text)
+
+        return (
+            200,
+            {
+                "status": top_status,
+                "turn_id": turn["turn_id"],
+                "request_id": clean_req_id,
+                "source": "voice_assist",
+                "question": turn["question"],
+                "display_text": turn["display_text"],
+                "spoken_text": spoken_text,
+                "suppress_speech": suppress_speech,
+                "speech_reason": speech_reason,
+                "chirp": turn["chirp"],
+                "expression": turn["expression"],
+                "mood": turn["mood"],
+                "faceplate_ack": resp["faceplate_ack"],
+                "speech": resp["speech"],
+                "turn": turn,
+            },
+        )
+
     def get_vocalizer_status(self) -> dict[str, Any]:
         snap = self.get_snapshot()
         return snap["vocalizer"]
@@ -1387,6 +1667,12 @@ class VexConsoleEngine:
                         break
         return rec
 
+    def get_voice_policy_state(self) -> str:
+        """Return safe current voice policy state (READY, OVERNIGHT_SILENT, SIMULATED_MUTED)."""
+        snap = self.get_snapshot()
+        return str(snap.get("voice_input", {}).get("policy_state", "READY"))
+
     def shutdown(self) -> None:
-        """Stop background vocalizer worker cleanly."""
+        """Stop optional voice ingress listener and background vocalizer worker cleanly."""
+        self.voice_ingress.shutdown()
         self.vocalizer.shutdown()

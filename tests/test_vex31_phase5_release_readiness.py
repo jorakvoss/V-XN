@@ -52,6 +52,7 @@ _GLOBAL_FORBIDDEN_PATTERNS = (
     re.compile(r"echo_dot_\d+_[a-f0-9]{4,}", re.IGNORECASE),
     re.compile(r"assist_satellite\.echo_dot_[a-z0-9_]+", re.IGNORECASE),
     re.compile(r"eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}"),  # JWT / HA Long-Lived Token
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
 )
 
 # Synthetic RFC1918 IPs may appear in auth unit-test fixtures (testing LAN 403 rejection),
@@ -67,14 +68,17 @@ _FORBIDDEN_FILENAMES = frozenset(
         "status.json",
         "awareness_state.json",
         "vocalizer.json",
+        "voice_ingress.json",
         "ha_token",
         "ha_vocalizer_secret",
         "ha_vocalizer_token",
+        "ha_voice_token",
         "command_token",
     }
 )
 
 _FORBIDDEN_DB_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3"})
+_FORBIDDEN_TLS_SUFFIXES = frozenset({".crt", ".key", ".pem", ".csr", ".srl"})
 
 
 def _git_tracked_or_staged_files(root: Path) -> set[Path]:
@@ -150,6 +154,9 @@ def audit_repository_security(
             continue
         if path.suffix.lower() in _FORBIDDEN_DB_SUFFIXES:
             violations.append(f"Unexpected persistent database file found in repo: {rel}")
+            continue
+        if path.suffix.lower() in _FORBIDDEN_TLS_SUFFIXES:
+            violations.append(f"Forbidden TLS certificate/key artifact found in repo: {rel}")
             continue
         if path.resolve() in resolved_skips:
             continue

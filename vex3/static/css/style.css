@@ -1599,6 +1599,34 @@ body {
   border-radius: 2px;
 }
 
+.conv-turn.conv-turn-voice {
+  border-left-color: var(--green-core);
+  background: rgba(16, 26, 24, 0.92);
+}
+
+.conv-src-badge {
+  font-family: var(--font-mono);
+  font-size: 0.52rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  padding: 1px 4px;
+  border-radius: 2px;
+  flex-shrink: 0;
+  text-transform: uppercase;
+}
+
+.conv-src-voice {
+  color: var(--green-core);
+  background: rgba(34, 230, 107, 0.14);
+  border: 1px solid rgba(34, 230, 107, 0.42);
+}
+
+.conv-src-typed {
+  color: var(--text-secondary);
+  background: rgba(93, 108, 123, 0.14);
+  border: 1px solid var(--border-dim);
+}
+
 .conv-q-row,
 .conv-a-row {
   display: flex;
@@ -2706,9 +2734,11 @@ body.touch-480-preview .conv-a-text {
 body.touch-480 .conv-chirp,
 body.touch-480 .conv-expr,
 body.touch-480 .conv-badge,
+body.touch-480 .conv-src-badge,
 body.touch-480-preview .conv-chirp,
 body.touch-480-preview .conv-expr,
-body.touch-480-preview .conv-badge {
+body.touch-480-preview .conv-badge,
+body.touch-480-preview .conv-src-badge {
   font-size: 0.46rem;
   padding: 0 3px;
 }

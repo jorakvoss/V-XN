@@ -1,0 +1,19 @@
+{
+  "_comment": "Opt-in VEX 3.2 Voice Ingress config. Copy to ~/.config/vex/voice_ingress.json (chmod 600). Disabled by default so vex-console.service stays strictly 127.0.0.1:5000. Preferred internal DNS hostname: vex.home.arpa (issue TLS cert with SAN DNS:vex.home.arpa). Restrict port 5001 at the Pi firewall strictly to your Home Assistant host IP while preserving SSH (e.g., sudo ufw allow OpenSSH && sudo ufw allow from <home-assistant-lan-ip> to any port 5001 proto tcp). NEVER commit real values.",
+  "enabled": false,
+  "bind_host": "<pi-lan-ip>",
+  "port": 5001,
+  "allowed_ips": [
+    "<home-assistant-lan-ip>"
+  ],
+  "token_file": "~/.config/vex/ha_voice_token",
+  "tls_enabled": true,
+  "tls_cert_file": "~/.config/vex/tls/vex-voice.crt",
+  "tls_key_file": "~/.config/vex/tls/vex-voice.key",
+  "tls_ca_file": "",
+  "tls_require_client_cert": false,
+  "max_body_bytes": 4096,
+  "max_concurrent": 4,
+  "socket_timeout_seconds": 5.0,
+  "auth_fail_limit_per_min": 10
+}

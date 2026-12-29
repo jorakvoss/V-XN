@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=VEX 3.1 Diagnostics Console (HP E223 Kiosk)
-Comment=Launch VEX 3.1 Diagnostics Console fullscreen on 1920x1080 monitor
-Exec=/home/pi/V-XN-3.1/vex3/deploy/start-kiosk-1080p.sh
+Name=VEX 3.2 Diagnostics Console (HP E223 Kiosk)
+Comment=Launch VEX 3.2 Diagnostics Console fullscreen on 1920x1080 monitor
+Exec=/home/pi/V-XN-3.2/vex3/deploy/start-kiosk-1080p.sh
 Terminal=false
 X-GNOME-Autostart-enabled=true

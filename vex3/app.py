@@ -13,6 +13,7 @@ Security:
 from __future__ import annotations
 
 import argparse
+import atexit
 import os
 import re
 import sys
@@ -38,8 +39,9 @@ def create_app(
     state_dir: str | Path | None = None,
     enable_ha: bool | None = None,
     engine: VexConsoleEngine | None = None,
+    start_voice_ingress: bool = True,
 ) -> Flask:
-    """Create and configure the VEX 3.0 Flask diagnostics application."""
+    """Create and configure the VEX 3.2 Flask diagnostics application."""
     mode = (initial_mode or os.environ.get("VEX_MODE", "simulated")).strip().lower()
     if mode not in ("simulated", "live"):
         mode = "simulated"
@@ -53,6 +55,12 @@ def create_app(
             enable_ha=enable_ha,
         )
     )
+
+    if start_voice_ingress:
+        # Opt-in only: stays disabled unless ~/.config/vex/voice_ingress.json enables it.
+        # Fails closed without raising so localhost diagnostics console is never disrupted.
+        vex_engine.voice_ingress.start()
+        atexit.register(vex_engine.shutdown)
 
     flask_app = Flask(
         __name__,
@@ -82,11 +90,12 @@ def create_app(
             {
                 "status": "ok",
                 "unit": "VEX",
-                "version": "3.1",
+                "version": "3.2",
                 "mode": vex_engine.mode,
                 "core_status": snap["core"]["status"],
                 "home_assistant_status": snap["home_assistant"]["status"],
                 "vocalizer_state": snap["vocalizer"]["state"],
+                "voice_ingress_state": snap["voice_input"]["ingress"]["state"],
             }
         )
 

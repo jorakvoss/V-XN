@@ -1,0 +1,12 @@
+{
+  "domain": "vex_conversation",
+  "name": "VEX Astromech Conversation",
+  "codeowners": ["@jorakvoss"],
+  "config_flow": true,
+  "dependencies": ["conversation"],
+  "documentation": "https://github.com/jorakvoss/V-XN",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "requirements": [],
+  "version": "3.2.0"
+}

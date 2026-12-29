@@ -389,12 +389,12 @@ class RestrictedVocalizer:
                 return self._store_record_locked(rec)
 
         # 1. Policy gates (evaluated strictly before touching any queue or network)
-        if source == "voice_assist":
-            return _reject("VOICE_PIPELINE_HANDLES_TTS", "Voice assistant pipeline speaks directly")
         if simulated:
             return _reject("SKIPPED_SIMULATION", "Speech playback disabled in simulation mode")
         if overnight_standby and self.config.respect_overnight_standby:
             return _reject("SUPPRESSED_OVERNIGHT", "Muted during overnight standby; not queued for later")
+        if source == "voice_assist":
+            return _reject("VOICE_PIPELINE_HANDLES_TTS", "Voice assistant pipeline speaks directly")
         if not speak_requested:
             return _reject("USER_MUTED", "Operator speech toggle is off")
         if not self.config.enabled:

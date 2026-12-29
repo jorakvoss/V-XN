@@ -1,198 +1,305 @@
-# V-XN // Vex 3.1
+# V-XN // Vex 3.2
 
 > A tiny astromech companion for Raspberry Pi.
 
 V-XN is a Star Wars–inspired astromech companion for Raspberry Pi. It quietly monitors Home Assistant, tracks system health, reacts to touch and motion, spars playfully with the operator, judges questionable engineering choices, and occasionally reminds everyone that it's probably DNS.
 
-**Vex 3.1** builds on the unified **Vex 3.0** core and diagnostics HUD (`vex2/vex2.py` + `vex3/`) designed for a **Raspberry Pi 5 (4GB RAM, Debian 13)** driving an **HP E223 1920×1080** primary monitor and a native **480×320 SPI faceplate**, adding:
-- A local-first, RAM-only **Conversation Engine** (`vex3/conversation.py`) grounded in real live telemetry and permitted Home Assistant awareness data (zero fabrication on stale/unavailable sensors).
-- Synchronized conversational replies, turn IDs, chirps, pagination, and iris expressions on the **native 480×320 SPI faceplate** via `/run/vex`.
-- An optional, independent **Restricted Vocalizer** (`vex3/vocalizer.py`) that speaks intentional replies through a local-only Home Assistant webhook locked to a single fixed `assist_satellite.announce` (`preannounce: false`) Echo Dot target.
-- A responsive **Conversation** panel in the diagnostics console (1920×1080, mobile, and 480×320 `03 CHAT` tab) kept cleanly separate from the rolling 100-event **System Event Log**.
+**Vex 3.2 (Phase 6A — Hey Vex Voice Input Integration)** builds on **Vex 3.1** (`vex2/vex2.py` + `vex3/`) for a **Raspberry Pi 5 (4GB RAM, Debian 13)** driving an **HP E223 1920×1080** primary monitor, a native **480×320 SPI faceplate**, and a rooted **Echo Dot Gen 2** (`echo-dot-assist` / ESPHome), adding:
+- **Spoken `"Hey Vex"` Voice Routing:** Routes spoken questions from Home Assistant's local STT through a dedicated, non-controlling **`vex_conversation`** custom integration (UI Config Flow) into Vex's existing shared `ConversationEngine`.
+- **Verified HTTPS Narrow Voice Ingress (`vex3/voice_ingress.py`):** Opt-in, disabled-by-default TLS 1.2+ listener (`https://vex.home.arpa:5001`) with strict Home Assistant source-IP allowlisting, dedicated Bearer token, bounded concurrency/handshake timeouts, and zero plaintext fallback — keeping the full Flask Diagnostics Console strictly localhost-only (`127.0.0.1:5000`).
+- **Unified Console & Faceplate Sync:** Spoken (`YOU · VOICE`) and typed (`YOU · TYPED`) turns share the exact same RAM-only 10-turn transcript, live Pi 5 + read-only HA telemetry context, and non-blocking SPI faceplate synchronization.
+- **Single-Playback & Acoustic Echo Guard:** Spoken replies return directly through the originating Home Assistant Assist TTS pipeline without invoking the outbound vocalizer webhook (while keeping the typed `SPEAK` toggle and restricted vocalizer webhook intact), paired with conservative acoustic echo suppression and wake-phrase scrubbing.
 
-> **Roadmap Note:** **Phase 6A** (`Hey Vex` wake-word voice-input routing) and **Phase 6B** (optional external AI conversation provider) are intentionally deferred until VEX 3.1 has been deployed and validated on the physical Raspberry Pi 5.
+> **Roadmap Note:** **Phase 6B** (optional external AI-powered natural conversation provider) remains deferred until VEX 3.2 (Phase 6A) has been deployed and validated on the physical Raspberry Pi 5.
 
 ---
 
 ## Architecture Overview
 
 ```text
-Home Assistant (read-only 1x/min)
-   └─▶ vex2/ha_monitor/monitor.py ──▶ vex2/ha_monitor/status.json + awareness_state.json
-                                              │ (read-only)          │ (read-only)
-                                              ▼                      ▼
-  ┌────────────────────────────────────────────┐    ┌───────────────────────────────────────────┐
-  │ VEX CORE (vex-core.service → vex2/vex2.py) │    │ DIAGNOSTICS CONSOLE (vex-console.service) │
-  │ Sole hardware owner (NEVER run 2 copies!): │    │ Localhost-only Flask HUD (127.0.0.1:5000) │
-  │ • /dev/fb1 (480x320 SPI faceplate, 8 FPS)  │    │ • Live Pi 5 telemetry (/proc, /sys, vcio) │
-  │ • ADS7846 touchscreen (/dev/input/event*)  │    │ • Isolated SIM mode + LIVE mode           │
-  │ • ESP32 PIR serial (/dev/serial/by-id/...) │    │ • Read-only HA 4-state reader             │
-  │ • Daytime naps & 00:00–07:00 ET standby    │    │ • Local RAM-only ConversationEngine       │
-  │ • display_reply sync, pagination & irises  │    │ • CSRF + loopback/token + rate-limit guard│
-  └─────────────────────┬──────────────────────┘    └──────────┬────────────────────┬───────────┘
-                        │ atomic write (~1s / on event)        │ read-only + cmds   │ async bounded queue
-                        ▼                                      ▼                    ▼
-                  /run/vex/state.json (tmpfs, 0750) ◀── /run/vex/commands/    RestrictedVocalizer
-                                                                                    │ POST /api/webhook/<id>
-                                                                                    │ (local_only, shared secret)
-                                                                                    ▼
-                                                                      HA Restricted Automation
-                                                                      • Fixed assist_satellite.announce
-                                                                      • preannounce: false, mode: single
-                                                                      • trace.stored_traces: 0
-                                                                                    ▼
-                                                                           Rooted Echo Dot Gen 2
+Home Assistant (read-only 1x/min)                         Rooted Echo Dot Gen 2 ("Hey Vex")
+   └─▶ vex2/ha_monitor/monitor.py                            │ 1. Custom wake word + local STT
+          │ status.json + awareness_state.json               ▼
+          │ (read-only)                       HA Dedicated "Vex" Assist Pipeline
+          │                                   • Custom Conversation Agent: vex_conversation
+          │                                   • Zero HA device-control permissions
+          │                                   • Verified HTTPS (SAN: DNS:vex.home.arpa)
+          │                                                  │ POST /api/voice/ask (Bearer token)
+          ▼                                                  ▼
+┌────────────────────────────────────┐    ┌─────────────────────────────────────────────────────┐
+│ VEX CORE (vex-core.service)        │    │ DIAGNOSTICS CONSOLE (vex-console.service)           │
+│ Sole hardware owner (NEVER run 2!) │    │ • Flask HUD bound STRICTLY 127.0.0.1:5000           │
+│ • /dev/fb1 (480x320 SPI, 8 FPS)    │    │ • Opt-in VoiceIngressServer (TLS 1.2+, port 5001)   │
+│ • ADS7846 touch (/dev/input/...)   │    │   - IP-allowlisted to HA host only; no telemetry    │
+│ • ESP32 PIR (/dev/serial/by-id/..) │    │ • Shared ConversationEngine + RAM 10-turn history   │
+│ • Daytime naps & 00:00–07:00 ET    │    │ • Conservative echo guard & request_id dedupe       │
+│ • display_reply pagination & eyes  │    │   ├── voice_assist ──▶ Returns spoken_text to HA    │
+└────────────────┬───────────────────┘    │   │                    Assist TTS (single playback) │
+                 │ atomic tmpfs (~1s)     │   └── console_text ──▶ RestrictedVocalizer webhook  │
+                 ▼                        └──────────────┬────────────────────────┬─────────────┘
+          /run/vex/state.json (0750) ◀── /run/vex/commands/                       │ (typed SPEAK)
+                                                                                  ▼
+                                                                   HA Restricted Vocalizer Webhook
+                                                                   (local_only, trace.stored_traces: 0)
 ```
 
 ### Key Guarantees
-- **Zero Hardware Contention:** Only one `vex-core.service` instance may run at a time, and only `vex-core.service` opens `/dev/fb1`, ADS7846 touch input, and the CP2102 ESP32 serial port. `vex-console.service` does not join `dialout` or `input` and never opens serial or framebuffer devices.
-- **Zero microSD Wear & Bounded RAM:** Shared state (`/run/vex/`) lives on RAM-backed `tmpfs` (`0750`, `UMask=0027`, `RuntimeDirectoryPreserve=yes` on both services so independent restarts never delete `/run/vex`; `PrivateTmp=true` isolates only `/tmp` and `/var/tmp`). Conversation history is strictly RAM-only (capped at **10 turns**), System Event Log is strictly RAM-only (rolling **100 events**), and vocalizer request history is bounded (**50 records**, queue maxsize **3**). VEX 3.1 writes **zero** persistent conversation logs or databases to disk.
-- **Fail-Safe Independence:** Network errors, speech timeouts, or Home Assistant outages never block `vex2.py`'s 8 FPS animation loop and never prevent textual replies in the diagnostics console. If `vex-core.service` stops, the console continues serving live Pi 5 hardware metrics and text-only Q&A (`FP: CORE OFFLINE`) while disabling core-dependent commands.
-- **Honest Delivery & Duplicate Prevention:** HTTP `2xx` from Home Assistant is reported as `ACCEPTED_BY_HA` (`HA ACCEPTED`, `playback_confirmed: false`) rather than falsely claiming confirmed audio playback. Ambiguous HTTP timeouts (`TIMEOUT_AMBIGUOUS`) are **never** automatically retried and engage an extended dedupe/cooldown window to prevent duplicate speech.
-- **Overnight Standby & Daytime Naps:** During overnight standby (`00:00–07:00 America/New_York`), conversational questions receive silent web replies while `/dev/fb1` stays dark, the Echo Dot stays muted, and speech is **never queued** for morning playback. During daytime naps, intentional questions wake Vex cleanly.
-- **Physical Override & Read-Only HA Privacy:** Simulated drive controls and restraining bolt interlocks remain explicitly labeled `SIMULATED`; future physical manual control always outranks autonomous movement. The Home Assistant monitor remains strictly read-only, respects `VEX_ENABLE_HA` (default `true`), distinguishes `CONNECTED` / `STALE` / `DISCONNECTED` / `DISABLED`, and excludes bedrooms, cameras, smoke, CO, and safety nodes.
+- **Single-Core Hardware Ownership:** Only one `vex-core.service` instance may ever run at a time, and only `vex-core.service` accesses `/dev/fb1`, ADS7846 touch, and ESP32 CP2102 serial. `vex-console.service` stays isolated (`video` group only) and performs all network I/O outside the 8 FPS animation loop.
+- **Localhost-Only Diagnostics Console:** Flask always binds to `127.0.0.1:5000`. The opt-in Voice Ingress listener is **disabled by default**, never exposes the HUD, telemetry, commands, or configuration, requires verified TLS (`tls_enabled: true`, never downgrading to HTTP), enforces an explicit HA source-IP allowlist, and uses a dedicated voice token separate from `ha_token`, `ha_vocalizer_secret`, and `command_token`.
+- **Zero microSD Wear & Bounded RAM:** Shared state (`/run/vex/`) lives on RAM-backed `tmpfs` (`0750`, `UMask=0027`, `RuntimeDirectoryPreserve=yes`; `PrivateTmp=true` isolates only `/tmp` and `/var/tmp`). Conversation history is strictly RAM-only (**10 turns**), System Event Log is strictly RAM-only (**100 events**), and vocalizer/voice tracking buffers are bounded with zero persistent conversation databases or logs written to disk.
+- **Strict Overnight Silence (`00:00–07:00 America/New_York`) & Simulation Isolation:** During overnight standby or simulation mode, both typed and spoken questions are recorded honestly in the web console while keeping `/dev/fb1` dark (or untouched in SIM), suppressing physical speech playback (`suppress_speech: true`, empty speech payload), and never queuing overnight replies for morning playback.
+- **Read-Only HA Monitoring & Privacy Exclusions:** Existing read-only Home Assistant monitoring (`vex2/ha_monitor/monitor.py`, `vex2/ha_awareness.py`, `vex3/ha_reader.py`) and privacy exclusions (bedrooms, cameras, smoke, CO, safety nodes) remain completely intact. `vex_conversation` declares `ConversationEntityFeature(0)` (zero HA device control) and never falls back to HA's general-purpose control agent.
 
 ---
 
-## Side-by-Side Installation (Preserving Production VEX 3.0)
+## Side-by-Side Installation (Preserving Production VEX 3.1)
 
-Do **not** overwrite your working production **VEX 3.0** (`~/V-XN-3.0`) or legacy **Vex 2.0** (`~/V-XN`) directory. Install VEX 3.1 side-by-side so you can test safely and roll back in under a minute:
+Do **not** overwrite your working production **VEX 3.1** (`~/V-XN-3.1`) or earlier **VEX 3.0** (`~/V-XN-3.0`) directories. Deploy VEX 3.2 side-by-side in `~/V-XN-3.2` for clean verification and instant rollback:
 
-1. **Leave existing directories untouched** (`~/V-XN-3.0` and any legacy `~/V-XN`).
-2. **Back up your active VEX 3.0 systemd units** for instant rollback:
+1. **Leave `~/V-XN-3.1` untouched** and back up your active VEX 3.1 systemd units:
    ```bash
-   mkdir -p ~/.config/vex/backup-vex30
-   sudo cp /etc/systemd/system/vex-core.service ~/.config/vex/backup-vex30/
-   sudo cp /etc/systemd/system/vex-console.service ~/.config/vex/backup-vex30/
+   mkdir -p ~/.config/vex/backup-vex31
+   sudo cp /etc/systemd/system/vex-core.service ~/.config/vex/backup-vex31/
+   sudo cp /etc/systemd/system/vex-console.service ~/.config/vex/backup-vex31/
    ```
-3. **Clone VEX 3.1 into a separate directory (`~/V-XN-3.1`):**
+2. **Clone `vex-3.2` into a separate directory (`~/V-XN-3.2`):**
    ```bash
-   git clone -b vex-3.1 https://github.com/jorakvoss/V-XN.git ~/V-XN-3.1
-   cd ~/V-XN-3.1
+   git clone -b vex-3.2 https://github.com/jorakvoss/V-XN.git ~/V-XN-3.2
+   cd ~/V-XN-3.2
    ```
-4. **Create an isolated virtual environment for the VEX 3.1 console:**
+3. **Create an isolated virtual environment for the VEX 3.2 console:**
    ```bash
    python3 -m venv vex3/.venv
    vex3/.venv/bin/pip install --upgrade pip
    vex3/.venv/bin/pip install -r vex3/requirements.txt
    ```
-5. **Run the complete regression suite locally before touching services:**
+4. **Run the complete regression suite locally before touching production services:**
    - **Using system Python (recommended on Pi 5 with `python3-pil`, `python3-serial`, and `fonts-dejavu-core` installed via `apt`):**
      ```bash
-     cd ~/V-XN-3.1
+     cd ~/V-XN-3.2
      python3 -m unittest discover -s tests -v
      ```
-   - **Or running inside `vex3/.venv` (isolated venv without `--system-site-packages`):** install [`requirements-test.txt`](requirements-test.txt) (adds `Pillow` and `pyserial` alongside `Flask` so Vex Core tests can run inside the venv):
+   - **Or running inside `vex3/.venv` (isolated venv without `--system-site-packages`):** install [`requirements-test.txt`](requirements-test.txt) (adds `Pillow` and `pyserial` alongside `Flask`):
      ```bash
-     cd ~/V-XN-3.1
+     cd ~/V-XN-3.2
      vex3/.venv/bin/pip install -r requirements-test.txt
      vex3/.venv/bin/python -m unittest discover -s tests -v
      ```
-6. **Optional non-disruptive stage test (while VEX 3.0 stays live):**
-   - Start `vex3/app.py` in isolated `simulated` mode on an alternate port (never touches `/run/vex`, hardware, or speech):
-     ```bash
-     ~/V-XN-3.1/vex3/.venv/bin/python ~/V-XN-3.1/vex3/app.py --host 127.0.0.1 --port 5050 --mode simulated
-     ```
-   - Open `http://127.0.0.1:5050/` to preview the updated UI, then press `Ctrl+C` to stop the staging server.
-7. **Cut over cleanly (one core instance at a time!):**
-   - Stop the running VEX 3.0 services **before** starting VEX 3.1 so two `vex-core` processes never compete for `/dev/fb1`, ADS7846 touch, or ESP32 serial:
-     ```bash
-     sudo systemctl stop vex-console.service vex-core.service
-     ```
-   - Verify no legacy or duplicate core process is running:
-     ```bash
-     pgrep -af 'vex2\.py|vex3/app\.py' || echo "Clean — no active VEX processes"
-     ```
-   - Install/update the systemd units to point at `/home/<your-user>/V-XN-3.1` (preserve your existing `User=`, `Group=`, and any `VEX_HA_STATUS_FILE` / `VEX_HA_MEMORY_FILE` paths):
-     ```bash
-     sudo cp ~/V-XN-3.1/vex3/deploy/vex-core.service /etc/systemd/system/vex-core.service
-     sudo cp ~/V-XN-3.1/vex3/deploy/vex-console.service /etc/systemd/system/vex-console.service
-     sudo nano /etc/systemd/system/vex-core.service
-     sudo nano /etc/systemd/system/vex-console.service
+5. **Optional non-disruptive stage preview (while VEX 3.1 stays live):**
+   ```bash
+   ~/V-XN-3.2/vex3/.venv/bin/python ~/V-XN-3.2/vex3/app.py --host 127.0.0.1 --port 5050 --mode simulated
+   ```
+   Open `http://127.0.0.1:5050/` to inspect the VEX 3.2 UI (`VOICE: OFF` while unconfigured), then press `Ctrl+C`.
+6. **Configure Voice Ingress TLS, token, and firewall** (see sections below — optional; VEX 3.2 also runs cleanly with voice ingress disabled).
+7. **Single-core cutover (NEVER run two `vex-core` instances simultaneously):**
+   ```bash
+   sudo systemctl stop vex-console.service vex-core.service
+   pgrep -af 'vex2\.py|vex3/app\.py' || echo "Clean — no active VEX processes"
 
-     sudo systemctl daemon-reload
-     sudo systemctl enable --now vex-core.service
-     sudo systemctl enable --now vex-console.service
-     ```
+   sudo cp ~/V-XN-3.2/vex3/deploy/vex-core.service /etc/systemd/system/vex-core.service
+   sudo cp ~/V-XN-3.2/vex3/deploy/vex-console.service /etc/systemd/system/vex-console.service
+   sudo nano /etc/systemd/system/vex-core.service      # verify User=, Group=, paths
+   sudo nano /etc/systemd/system/vex-console.service   # preserve VEX_HA_STATUS_FILE / VEX_HA_MEMORY_FILE if set
 
-*(First-time Raspberry Pi 5 installations also need the system packages and `/etc/tmpfiles.d/vex.conf` below.)*
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now vex-core.service
+   sudo systemctl enable --now vex-console.service
+   ```
 
-### System Packages, Groups & `/run/vex` (First-Time Setup)
+*(First-time Raspberry Pi 5 installations also install system packages and `/etc/tmpfiles.d/vex.conf`:)*
 ```bash
 sudo apt update
-sudo apt install -y python3 python3-venv python3-pip python3-pil python3-serial python3-requests fonts-dejavu-core curl
+sudo apt install -y python3 python3-venv python3-pip python3-pil python3-serial python3-requests fonts-dejavu-core curl openssl ufw
 sudo apt install -y raspi-utils   # Optional: live undervoltage/throttling via vcgencmd
 sudo apt install -y chromium      # Optional: HP E223 1920x1080 kiosk mode
 
-sudo cp ~/V-XN-3.1/vex3/deploy/vex-tmpfiles.conf /etc/tmpfiles.d/vex.conf
+sudo cp ~/V-XN-3.2/vex3/deploy/vex-tmpfiles.conf /etc/tmpfiles.d/vex.conf
 sudo nano /etc/tmpfiles.d/vex.conf
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/vex.conf
 ls -ld /run/vex   # Expect: drwxr-x--- ... <user> <group> /run/vex
 ```
 
-Linux group boundaries:
-- **`vex-core.service`:** `dialout`, `input`, `video` (sole owner of CP2102 ESP32 serial, ADS7846 touch, `/dev/fb1`).
-- **`vex-console.service`:** `video` only (optional read-only `/dev/vcio` for `vcgencmd`); excluded from `dialout` and `input`.
-
-### Preserving Read-Only Home Assistant Monitoring
-- Your existing read-only HA token remains outside Git at `~/.config/vex/ha_token` (`chmod 600`).
-- If your existing VEX 3.0 or Vex 2.0 cron/timer already updates `status.json` and `awareness_state.json`, keep it running and set `VEX_HA_STATUS_FILE` and `VEX_HA_MEMORY_FILE` in `vex-console.service` to read those existing files read-only.
-- Or install the included timer (`vex3/deploy/vex-ha-monitor.service` + `vex-ha-monitor.timer`) pointing at `~/V-XN-3.1/vex2/ha_monitor/monitor.py`.
-
 ---
 
-## Secure Echo Dot Vocalizer Setup (Local-Only HA Webhook — Recommended)
+## Verified HTTPS Voice Ingress Setup (`vex.home.arpa`)
 
-VEX 3.1 keeps speech completely independent of the read-only Home Assistant monitor. The recommended production transport is a **local-only Home Assistant webhook automation** (`ha_webhook`) so no unrestricted HA API token lives on the Raspberry Pi and Home Assistant itself enforces the single permitted action (`assist_satellite.announce`, `preannounce: false`) and single fixed Echo Dot satellite target.
+All voice ingress credentials, certificates, private keys, and configuration files live strictly outside Git under `~/.config/vex/`.
 
-### 1. Generate Strong Random Webhook ID & Shared Secret on the Pi 5
-Never store real secrets, entity IDs, or LAN IPs inside Git. Keep all local credentials under `~/.config/vex/` with strict permissions:
+### 1. Internal DNS (`vex.home.arpa`)
+Create a local DNS A-record in Pi-hole (or your LAN router) resolving **`vex.home.arpa`** (RFC 8375 internal home domain) to your Raspberry Pi 5's static LAN IP address. Verify from your Home Assistant host that `vex.home.arpa` resolves cleanly to the Pi 5.
+
+### 2. Generate Dedicated Voice Ingress Token (Separate from All Other Credentials)
+Never reuse `ha_token`, `ha_vocalizer_secret`, or `command_token`:
 ```bash
 mkdir -p ~/.config/vex
 chmod 700 ~/.config/vex
 
-# Generate two independent random 32-byte URL-safe values:
-WEBHOOK_ID="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-VOC_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-
-printf '%s\n' "$VOC_SECRET" > ~/.config/vex/ha_vocalizer_secret
-chmod 600 ~/.config/vex/ha_vocalizer_secret
-
-echo "Copy these two values into Home Assistant secrets.yaml:"
-echo "  vex_vocalizer_webhook_id: $WEBHOOK_ID"
-echo "  vex_vocalizer_secret: $VOC_SECRET"
+VOICE_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+printf '%s\n' "$VOICE_TOKEN" > ~/.config/vex/ha_voice_token
+chmod 600 ~/.config/vex/ha_voice_token
+echo "Save this dedicated voice token for the Home Assistant UI Config Flow:"
+echo "  $VOICE_TOKEN"
 ```
 
-### 2. Create `~/.config/vex/vocalizer.json` Outside the Repository
-Copy the template and edit with your local Home Assistant LAN URL and generated `webhook_id` (leave `satellite_entity_id` and `token_file` unused for `ha_webhook`):
+### 3. Generate Local Root CA & Leaf TLS Certificate (`SAN: DNS:vex.home.arpa`)
+Issuing a local CA once and signing a renewable leaf certificate with `subjectAltName = DNS:vex.home.arpa` lets Home Assistant verify the server certificate cleanly via `ca_cert_path` and lets you renew the leaf certificate later without reconfiguring Home Assistant:
+
 ```bash
-cp ~/V-XN-3.1/vex3/deploy/vocalizer.example.json ~/.config/vex/vocalizer.json
-chmod 600 ~/.config/vex/vocalizer.json
-nano ~/.config/vex/vocalizer.json
+mkdir -p ~/.config/vex/tls
+chmod 700 ~/.config/vex/tls
+cd ~/.config/vex/tls
+
+# 1. Create a local VEX Root CA (valid 10 years; move vex-voice-ca.key OFF the Pi to
+#    secure offline storage after signing the leaf certificate below!)
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+  -nodes -days 3650 \
+  -keyout vex-voice-ca.key \
+  -out vex-voice-ca.crt \
+  -subj "/CN=VEX Local Voice CA" \
+  -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign"
+
+# 2. Generate server private key + CSR for vex.home.arpa
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+  -nodes \
+  -keyout vex-voice.key \
+  -out vex-voice.csr \
+  -subj "/CN=vex.home.arpa"
+
+# 3. Sign leaf server certificate with explicit DNS:vex.home.arpa SAN (valid 397 days)
+cat > vex-voice-ext.cnf <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:vex.home.arpa
+EOF
+
+openssl x509 -req -in vex-voice.csr \
+  -CA vex-voice-ca.crt -CAkey vex-voice-ca.key -CAcreateserial \
+  -out vex-voice.crt -days 397 -sha256 \
+  -extfile vex-voice-ext.cnf
+
+# 4. Enforce strict permissions, clean temporary CSR/cnf, and verify chain + SAN
+rm -f vex-voice.csr vex-voice-ext.cnf
+chmod 600 vex-voice-ca.key vex-voice.key
+chmod 644 vex-voice-ca.crt vex-voice.crt
+openssl verify -CAfile vex-voice-ca.crt vex-voice.crt
+openssl x509 -in vex-voice.crt -noout -subject -ext subjectAltName -dates
+
+# 5. Recommended PKI hardening: move vex-voice-ca.key (and vex-voice-ca.srl) OFF the Pi
+#    to secure offline storage / password vault, then remove vex-voice-ca.key from the Pi.
+#    Runtime Voice Ingress only needs vex-voice.crt and vex-voice.key (0600).
+#    rm -f ~/.config/vex/tls/vex-voice-ca.key ~/.config/vex/tls/vex-voice-ca.srl
 ```
-Set `"enabled": true`, `"transport": "ha_webhook"`, `"ha_url": "http://<your-ha-lan-ip>:8123"`, `"webhook_id": "<your-generated-webhook-id>"`, and `"secret_file": "~/.config/vex/ha_vocalizer_secret"`. Verify permissions:
+
+### 4. Configure `~/.config/vex/voice_ingress.json`
 ```bash
-ls -la ~/.config/vex/
-# Expect: drwx------ ~/.config/vex
-#         -rw------- vocalizer.json
-#         -rw------- ha_vocalizer_secret
+cp ~/V-XN-3.2/vex3/deploy/voice_ingress.example.json ~/.config/vex/voice_ingress.json
+chmod 600 ~/.config/vex/voice_ingress.json
+nano ~/.config/vex/voice_ingress.json
+```
+Set:
+- `"enabled": true`
+- `"bind_host": "<your-pi5-lan-ip>"`
+- `"port": 5001`
+- `"allowed_ips": ["<your-home-assistant-lan-ip>"]` (wildcard `*`, `0.0.0.0/0`, and `::/0` are rejected!)
+- `"token_file": "~/.config/vex/ha_voice_token"`
+- `"tls_enabled": true` (never falls back to plaintext HTTP if certs fail)
+- `"tls_cert_file": "~/.config/vex/tls/vex-voice.crt"`
+- `"tls_key_file": "~/.config/vex/tls/vex-voice.key"`
+
+Verify permissions:
+```bash
+ls -la ~/.config/vex/ ~/.config/vex/tls/
+# Expect: drwx------ ~/.config/vex and ~/.config/vex/tls
+#         -rw------- voice_ingress.json, ha_voice_token, vex-voice.key, vex-voice-ca.key
 ```
 
-### 3. Add the Restricted Automation in Home Assistant
-1. Add both generated values to Home Assistant `secrets.yaml`:
-   ```yaml
-   vex_vocalizer_webhook_id: "<your-generated-webhook-id>"
-   vex_vocalizer_secret: "<your-generated-shared-secret>"
-   ```
-2. Create the automation from [`vex3/deploy/ha_vocalizer_automation.example.yaml`](vex3/deploy/ha_vocalizer_automation.example.yaml), replacing `assist_satellite.<your_echo_dot_entity>` with your Echo Dot's Assist Satellite entity ID inside Home Assistant only.
-3. Restart `vex-console.service` (`sudo systemctl restart vex-console.service`) so it loads `~/.config/vex/vocalizer.json`.
+### 5. Pi Firewall Restrictions (Preserving SSH & Existing Access)
+Restrict port `5001/tcp` strictly to your Home Assistant host IP while **allowing SSH first** so you never lock yourself out, and keeping port `5000` strictly localhost-only (`127.0.0.1:5000`, never exposed via firewall):
+```bash
+# ALWAYS allow SSH before enabling UFW!
+sudo ufw allow OpenSSH
 
-### 4. Home Assistant Trace & Log Retention Considerations
-Because the webhook JSON body contains both `message` and `secret`, prevent Home Assistant from retaining unnecessary copies:
-- **Disable automation traces:** The template sets `trace: { stored_traces: 0 }` so Home Assistant does not save `trigger.json` (conversation text or shared secret) in automation debug traces.
-- **Avoid debug webhook logging:** Do not set `homeassistant.components.webhook` or `homeassistant.components.automation` to `debug` in `configuration.yaml`.
-- **Optional recorder/logbook exclusion:** To omit trigger timestamps from HA history as well, exclude `automation.vex_3_1_restricted_vocalizer_announce` under `recorder.exclude.entities` and `logbook.exclude.entities` in `configuration.yaml`.
-- **No vocalizer required:** If `~/.config/vex/vocalizer.json` is absent or `"enabled": false`, VEX 3.1 runs cleanly in text-only mode (`SPEECH: DISABLED`, `SPEAK N/A`).
+# Allow VEX Voice Ingress (TLS port 5001) ONLY from your Home Assistant host IP
+sudo ufw allow from <your-home-assistant-lan-ip> to any port 5001 proto tcp comment 'VEX 3.2 HA Voice Ingress'
+
+# Keep default incoming policy deny (port 5000 stays strictly 127.0.0.1 localhost-only)
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw enable
+sudo ufw status verbose
+```
+*(If using `nftables` directly instead of `ufw`, add an explicit `ip saddr <your-home-assistant-lan-ip> tcp dport 5001 accept` rule in your `input` chain alongside your existing `tcp dport 22 accept` and loopback rules.)*
+
+### 6. TLS Certificate Renewal Procedure
+Check remaining certificate lifetime at any time:
+```bash
+openssl x509 -in ~/.config/vex/tls/vex-voice.crt -noout -enddate
+```
+To renew `vex-voice.crt` before expiry (zero Home Assistant changes needed while `vex-voice-ca.crt` remains valid — generate the CSR on the Pi, sign it wherever `vex-voice-ca.key` is retained offline, and copy the renewed public `vex-voice.crt` back to `~/.config/vex/tls/vex-voice.crt`):
+```bash
+# On the Pi: generate a fresh CSR using the existing server key
+cd ~/.config/vex/tls
+openssl req -new -key vex-voice.key -out vex-voice.csr -subj "/CN=vex.home.arpa"
+
+# On your offline CA host (holding vex-voice-ca.key and vex-voice-ca.crt):
+printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:vex.home.arpa\n' > vex-voice-ext.cnf
+openssl x509 -req -in vex-voice.csr \
+  -CA vex-voice-ca.crt -CAkey vex-voice-ca.key -CAcreateserial \
+  -out vex-voice.crt -days 397 -sha256 -extfile vex-voice-ext.cnf
+rm -f vex-voice.csr vex-voice-ext.cnf
+
+# Back on the Pi (after copying renewed public vex-voice.crt into ~/.config/vex/tls/):
+chmod 644 ~/.config/vex/tls/vex-voice.crt
+openssl verify -CAfile ~/.config/vex/tls/vex-voice-ca.crt ~/.config/vex/tls/vex-voice.crt
+sudo systemctl restart vex-console.service
+```
+
+---
+
+## Home Assistant `vex_conversation` Integration & Assist Pipeline Setup
+
+### Compatibility Requirements
+- **Home Assistant Core:** `2024.12` or newer (tested against the modern `ConversationEntity._async_handle_message` + `async_process` compatibility API, Python `3.12+`/`3.13+`).
+- **Required Built-In HA Integrations:** `conversation` and `assist_pipeline` (plus your existing local STT, local TTS, and ESPHome `echo-dot-assist` with custom `Hey Vex` wake word).
+- **Zero Impact on Existing Assistants:** Your existing default Assist pipeline, read-only HA monitoring (`vex2/ha_monitor/monitor.py`), and restricted HA vocalizer webhook automation remain completely untouched.
+
+### 1. Copy the Public CA Certificate & Custom Component to Home Assistant
+1. Copy **only the public CA certificate** `~/.config/vex/tls/vex-voice-ca.crt` (NEVER copy `.key` files!) to your Home Assistant config directory at:
+   `/config/certs/vex-voice-ca.crt`
+2. Copy the integration folder `~/V-XN-3.2/vex3/deploy/ha_custom_component/vex_conversation` to:
+   `/config/custom_components/vex_conversation`
+3. Restart Home Assistant Core so it discovers `vex_conversation`.
+
+### 2. Add & Verify via Home Assistant UI Config Flow
+1. In Home Assistant, go to **Settings → Devices & Services → Add Integration** and search for **VEX Astromech Conversation**.
+2. Fill in the UI form (stored securely in HA `.storage`, redacted in diagnostic exports, never logged or committed to Git):
+   - **VEX Voice Ingress HTTPS URL:** `https://vex.home.arpa:5001` *(HTTP is rejected; certificate verification is always enforced)*
+   - **Dedicated VEX Voice Token:** *(paste the token from `~/.config/vex/ha_voice_token`)*
+   - **Local CA / Server Certificate Path:** `/config/certs/vex-voice-ca.crt`
+   - **Request Timeout:** `4.0` seconds
+   - **Satellite Label:** e.g., `Echo Dot` *(display label only)*
+3. Submitting tests live verified HTTPS connectivity against `GET /api/voice/health` before creating the entry. (Use **Reconfigure** in the integration menu anytime to rotate the token or update the CA path.)
+
+### 3. Create the Dedicated `"Vex"` Assist Pipeline
+1. Go to **Settings → Voice assistants → Add assistant**:
+   - **Name:** `Vex`
+   - **Conversation agent:** **VEX Astromech** *(zero HA device control; cannot fall back to HA's general control agent)*
+   - **Speech-to-text:** Your existing local STT (e.g., Whisper)
+   - **Text-to-speech:** Your existing local TTS (e.g., Piper)
+   - **Wake word:** Your existing custom **`Hey Vex`** wake word
+2. Assign the **`Vex`** pipeline to your rooted Echo Dot Gen 2 satellite (or secondary wake-word slot), leaving all other Home Assistant voice assistants unchanged.
+
+---
+
+## Existing VEX 3.1 Features Preserved
+
+### Secure Echo Dot Vocalizer (Local-Only HA Webhook for Typed Console `SPEAK`)
+Your existing VEX 3.1 restricted local-only Home Assistant webhook automation ([`vex3/deploy/ha_vocalizer_automation.example.yaml`](vex3/deploy/ha_vocalizer_automation.example.yaml)) and `~/.config/vex/vocalizer.json` (`chmod 600`) continue powering typed console replies when `SPEAK: ON` is enabled, with `local_only: true`, `mode: single`, `preannounce: false`, and `trace: { stored_traces: 0 }` preventing HA automation trace retention of conversation text or secrets.
+
+### Preserving Read-Only Home Assistant Monitoring
+Your read-only HA token remains at `~/.config/vex/ha_token` (`chmod 600`). Keep your existing `vex2/ha_monitor/monitor.py` cron/timer running and point `VEX_HA_STATUS_FILE` / `VEX_HA_MEMORY_FILE` in `vex-console.service` at its snapshots (or use `vex-ha-monitor.service` + `vex-ha-monitor.timer`).
 
 ---
 
@@ -200,89 +307,79 @@ Because the webhook JSON body contains both `message` and `secret`, prevent Home
 
 | Variable / CLI Flag | Default | Description |
 | :--- | :--- | :--- |
-| `VEX_HOST` / `--host` | `127.0.0.1` | Bind address (**localhost-only by default**). |
-| `VEX_PORT` / `--port` | `5000` | HTTP port for the diagnostics console. |
+| `VEX_HOST` / `--host` | `127.0.0.1` | Flask console bind address (**strictly localhost-only by default**). |
+| `VEX_PORT` / `--port` | `5000` | HTTP port for the localhost diagnostics console. |
 | `VEX_MODE` / `--mode` | `simulated` (`live` in systemd unit) | Initial telemetry mode (`simulated` or `live`). |
 | `VEX_ENABLE_HA` | `true` | Read local HA snapshot (`true`) or report `DISABLED` (`false`). |
 | `VEX_HA_STATUS_FILE` | `vex2/ha_monitor/status.json` | Optional read-only path override for side-by-side HA snapshot access. |
 | `VEX_HA_MEMORY_FILE` | `vex2/ha_monitor/awareness_state.json` | Optional read-only path override for side-by-side HA awareness state. |
 | `VEX_STATE_DIR` / `--state-dir` | `/run/vex` (fallback `/tmp/vex`) | RAM-backed shared state directory. |
-| `VEX_VOCALIZER_CONFIG` | `~/.config/vex/vocalizer.json` | Optional path override for external local vocalizer config. |
-| `VEX_ENABLE_SPEECH` | *(uses config)* | Global kill-switch: set `false` to force vocalizer `DISABLED` regardless of config file. |
-| `VEX_VOCALIZER_SECRET` | *(reads `secret_file`)* | Optional env override for webhook shared secret (prefer `chmod 600` file). |
-| `VEX_VOCALIZER_TOKEN` | *(reads `token_file`)* | Optional fallback token (only used if `transport` is `ha_service`; `ha_webhook` is recommended). |
-| `VEX_COMMAND_TOKEN` | *(unset)* | Optional shared token (or `~/.config/vex/command_token` mode `0600`) for authorized remote commands via `X-Vex-Token` or `Authorization: Bearer`. |
-| `VEX_REQUIRE_TOKEN_LOCAL` | `false` | Set `true` to require the command token even from `127.0.0.1`. |
-| `VEX_ALLOW_LAN_COMMANDS` | `false` | Leave `false` unless explicitly permitting unauthenticated LAN commands (cross-origin browser requests remain blocked). |
+| `VEX_VOCALIZER_CONFIG` | `~/.config/vex/vocalizer.json` | Optional path override for external local vocalizer config (typed `SPEAK`). |
+| `VEX_ENABLE_SPEECH` | *(uses config)* | Global kill-switch: `false` forces outbound vocalizer `DISABLED`. |
+| `VEX_VOICE_INGRESS_CONFIG` | `~/.config/vex/voice_ingress.json` | Optional path override for opt-in VEX 3.2 Voice Ingress config. |
+| `VEX_ENABLE_VOICE_INGRESS` | *(uses config; disabled if missing)* | Global kill-switch: `false` forces Voice Ingress `DISABLED`. |
+| `VEX_VOICE_TOKEN` | *(reads `token_file`)* | Optional env override for dedicated voice ingress token (prefer `chmod 600` file). |
+| `VEX_COMMAND_TOKEN` | *(unset)* | Optional shared token (or `~/.config/vex/command_token` mode `0600`) for localhost/remote console commands. |
 
 ---
 
 ## Optional: 1920×1080 Chromium Kiosk Setup (HP E223 Primary Monitor)
 
-The native **480×320 SPI `/dev/fb1` faceplate** runs independently via `vex-core.service`. To launch the diagnostics console fullscreen on the **HP E223 (1920×1080)**:
-
 ```bash
-chmod +x ~/V-XN-3.1/vex3/deploy/start-kiosk-1080p.sh
-~/V-XN-3.1/vex3/deploy/start-kiosk-1080p.sh
+chmod +x ~/V-XN-3.2/vex3/deploy/start-kiosk-1080p.sh
+~/V-XN-3.2/vex3/deploy/start-kiosk-1080p.sh
 ```
-
-Update `~/.config/labwc/autostart` (Wayland) or `~/.config/autostart/vex-kiosk-1080p.desktop` (X11) to point at `/home/<your-user>/V-XN-3.1/vex3/deploy/start-kiosk-1080p.sh`.
-
-*(480×320 responsive web preview remains accessible on desktop via the top-right **480×320** button or `http://127.0.0.1:5000/?mode=touch`.)*
+Update `~/.config/labwc/autostart` (Wayland) or `~/.config/autostart/vex-kiosk-1080p.desktop` (X11) to point at `/home/<your-user>/V-XN-3.2/vex3/deploy/start-kiosk-1080p.sh`.
 
 ---
 
-## Real-Hardware Acceptance Test Checklist (Raspberry Pi 5)
+## Real-Hardware Acceptance Test Checklist (Raspberry Pi 5 + Echo Dot)
 
-Run these checks on the physical Pi 5 after cutting over to VEX 3.1:
+Run these checks on the physical Pi 5 and Home Assistant instance after cutover:
 
-### 1. Services, Localhost Security & Health
+### 1. Services, Localhost Isolation, TLS & Firewall
 ```bash
 systemctl status vex-core.service vex-console.service --no-pager
-ss -tlnp | grep 5000                                 # Expect 127.0.0.1:5000
-ls -ld /run/vex && ls -la /run/vex                   # Expect 0750 tmpfs + fresh state.json
-curl -sS http://127.0.0.1:5000/api/health            # Expect version "3.1", core_status "ONLINE"
-curl -i -sS -X POST http://127.0.0.1:5000/api/conversation/ask \
-  -H 'Content-Type: application/json' \
-  -H 'Origin: https://evil.example' \
-  -d '{"question":"status","speak":false}' | head -n 5  # Expect HTTP 403 FORBIDDEN
+ss -tlnp | grep -E '5000|5001'                       # Expect 127.0.0.1:5000 and <pi-lan-ip>:5001 only
+sudo ufw status verbose                              # Confirm SSH + HA-only 5001; port 5000 NOT open
+curl -sS http://127.0.0.1:5000/api/health            # Expect version "3.2", voice_ingress_state "LISTENING"
+curl -sS --cacert ~/.config/vex/tls/vex-voice-ca.crt \
+  -H "Authorization: Bearer $(cat ~/.config/vex/ha_voice_token)" \
+  https://vex.home.arpa:5001/api/voice/health        # Expect {"status":"ok",...,"tls":true}
 ```
+- [ ] Verify a connection attempt to `https://vex.home.arpa:5001` from any non-HA LAN host is dropped by the firewall (or returns `403 FORBIDDEN` if allowed through firewall).
+- [ ] Verify the HP E223 console header shows `VOICE: TLS` and `SPEECH: READY` with zero browser console errors.
 
-### 2. HP E223 (1920×1080) Console & Conversation UI
-- [ ] Full HUD fits 1920×1080 with zero page scrolling; `CORE: LIVE`, `AWAKE`, and `SPEECH: READY` (or `SPEECH: DISABLED` if speech not yet configured) display accurately.
-- [ ] `SPEAK` defaults to **ON** when vocalizer is enabled; clicking toggles cleanly to `SPEAK: OFF` (`SPEECH: MUTED`).
-- [ ] Type `"How are your temps?"` and press **Enter** — verify live Pi 5 temperature + cooler RPM reply appears in `CONVERSATION` with `YOU` / `VEX` cards, chirp, expression, turn `#1`, `FP: SYNCED`, and `HA ACCEPTED` (never claiming confirmed playback).
-- [ ] Confirm conversational replies do **not** duplicate into `SYSTEM EVENT LOG`.
-- [ ] Ask about a privacy-excluded item (e.g., `"Check the bedroom camera"`) — confirm Vex refuses politely without leaking data.
+### 2. Wake-Word & Speech Recognition (`"Hey Vex"`)
+- [ ] Say `"Hey Vex, how are your temps?"` near the Echo Dot — confirm wake word triggers the dedicated `Vex` pipeline, STT transcribes accurately, and the HP E223 **CONVERSATION** panel displays a green-accented `YOU · VOICE` turn with live Pi 5 temperature + cooler RPM and `VOICE PIPELINE` badge.
+- [ ] Confirm conversational replies remain separate from `SYSTEM EVENT LOG`.
+- [ ] Confirm existing other Home Assistant voice assistants still function normally, and saying a device-control phrase to `"Hey Vex"` (e.g., `"Hey Vex, turn off all lights"`) does **not** control any HA device.
 
-### 3. Native 480×320 SPI Faceplate & Hardware Priority
-- [ ] Confirm the typed reply appears immediately on `/dev/fb1` with matching chirp and iris expression (`SMUG` / `AMUSED` / `SUSPICIOUS` / `ANNOYED` / `ALERT`), then smoothly returns to normal loop after reading duration.
-- [ ] Submit a long question/reply (e.g., `"Full status report"` or `"Help"`) and confirm clean multi-page pagination on the 480×320 SPI display.
-- [ ] Tap the physical ADS7846 touchscreen while a reply is active — confirm physical touch escalates immediately (`VEX // STARTLED`).
-- [ ] Trigger ESP32 PIR motion and verify motion indicator + event log still function normally.
-- [ ] Engage/disengage the simulated restraining bolt — verify narrowed glare irises + `BELLIGERENT` mood.
+### 3. Native 480×320 SPI Faceplate Synchronization & Daytime Nap Wake
+- [ ] Confirm `/dev/fb1` displays the spoken reply, chirp, and iris expression cleanly (and paginates multi-page replies smoothly) without interrupting the 8 FPS loop or physical touch/bolt/PIR priority.
+- [ ] Wait for a daytime nap (`SLEEPING`), then ask `"Hey Vex, are you awake?"` — confirm Vex wakes cleanly on `/dev/fb1` and answers aloud.
 
-### 4. Echo Dot Vocalizer & Failure Resilience
-- [ ] With `SPEAK: ON`, ask `"How is Pi-hole?"` — confirm Echo Dot speaks with `preannounce: false` (no chime) and UI displays `HA ACCEPTED`.
-- [ ] Toggle `SPEAK: OFF` and ask `"How is CPU?"` — confirm text + faceplate update cleanly with `MUTED` badge and Echo Dot stays silent.
-- [ ] Temporarily test an unreachable HA webhook (or stop HA briefly) and ask a question — confirm text reply still returns immediately (`HTTP 200`), SPI faceplate stays smooth at 8 FPS, and UI honestly displays `SPEECH OFFLINE` or `TIMEOUT (NO RETRY)`.
+### 4. Single Audio Playback & Preserved Typed `SPEAK`
+- [ ] Confirm each spoken `"Hey Vex"` question produces **exactly one** Echo Dot spoken response (via Assist TTS, zero duplicate vocalizer webhook announcement).
+- [ ] Type a question in the HP E223 console with `SPEAK: ON` — confirm a red-accented `YOU · TYPED` turn appears in the same shared transcript and speaks once via the restricted vocalizer webhook (`HA ACCEPTED`). Toggle `SPEAK: OFF` and verify typed silence (`MUTED`).
 
-### 5. Daytime Nap Wake
-- [ ] Wait until Vex enters a daytime nap (`SLEEPING` on console, closed irises on `/dev/fb1`), then ask an intentional question in the console — confirm Vex wakes immediately, displays the reply on `/dev/fb1`, and responds normally.
+### 5. Legitimate Follow-Up Questions
+- [ ] Immediately after Vex finishes answering a spoken question, ask short follow-ups (`"Hey Vex, what about RAM?"`, `"Hey Vex, how is CPU?"`, `"Hey Vex, thanks"`) — confirm every legitimate follow-up is answered normally and never falsely suppressed.
 
-### 6. Overnight Standby (`00:00–07:00 America/New_York`)
-- [ ] During overnight standby, submit a question in the web console with `SPEAK: ON` — confirm:
-  - Text reply appears silently in the web console.
-  - Badge reads `FP: NIGHT DARK` and `NIGHT MUTE` (`SPEECH: NIGHT MUTE`).
-  - `/dev/fb1` remains completely dark and Echo Dot stays silent.
-  - Nothing replays at `07:00` (overnight speech is never queued for later).
+### 6. Acoustic Echo Suppression
+- [ ] Confirm Vex's spoken playback never self-triggers `"Hey Vex"` or enters a self-talk loop; if Echo Dot acoustics feed back Vex's own multi-word reply within the 8-second echo window, confirm it is cleanly suppressed (`ECHO_SUPPRESSED`) without speaking back.
 
-### 7. Simulation Mode Isolation
-- [ ] Switch console to **SIM**, submit a question, toggle bolt, and ping motion — confirm `FP: SIM` and `SIM MUTED`, Echo Dot stays silent, and `/dev/fb1` + `/run/vex/state.json` remain completely untouched. Switch back to **LIVE**.
+### 7. Overnight Silence (`00:00–07:00 America/New_York`)
+- [ ] *(Physical Echo Dot validation — extends automated `IntentResponse` contract tests)* During overnight standby, say `"Hey Vex, how is CPU?"`:
+  - Confirm the turn appears silently in the HP E223 web console (`VOICE: NIGHT`, `FP: NIGHT DARK`, `NIGHT MUTE`).
+  - Confirm `/dev/fb1` stays completely dark.
+  - Confirm the Echo Dot stays completely silent with **no unwanted fallback announcement** and nothing replays at `07:00`.
 
-### 8. Rolling 100-Event Log & Bounded RAM
-- [ ] Confirm `SYSTEM EVENT LOG` stays chronologically ordered (oldest top, newest bottom), caps at `100 EVT`, preserves manual scroll when `AUTO` is paused, and resumes bottom-follow when `AUTO` is re-enabled.
-- [ ] Submit >10 conversational questions and confirm `CONVERSATION` stays capped at `10/10` with zero new files created on disk (`find ~/V-XN-3.1 -name '*.db' -o -name '*transcript*'`).
+### 8. Simulation Mode Isolation
+- [ ] Switch the console to **SIM** and ask `"Hey Vex, status?"` — confirm `VOICE: SIM`, honest simulation-mode text recorded in the console (`FP: SIM`, `SIM MUTED`), physical Echo Dot speech suppressed, and `/dev/fb1` + `/run/vex/state.json` completely untouched. Switch back to **LIVE**.
+
+### 9. Service Restart Persistence & Bounded RAM
+- [ ] Run `sudo systemctl restart vex-core.service` and separately `sudo systemctl restart vex-console.service` — confirm `/run/vex` permissions (`0750`) persist across independent restarts, `VOICE: TLS` and `CORE: LIVE` recover automatically, and zero conversation databases or transcript files are written to disk (`find ~/V-XN-3.2 -name '*.db' -o -name '*.sqlite*'`).
 
 ---
 
@@ -296,15 +393,12 @@ ps -eo pid,ppid,cmd,%cpu,%mem,rss --sort=-%cpu | grep -E 'vex2\.py|vex3/app\.py|
 free -h && uptime
 
 # Pi 5 core temperature, CPU clock, and undervoltage/throttling bitmask (0x0 = healthy)
-vcgencmd measure_temp
-vcgencmd measure_clock arm
-vcgencmd get_throttled
+vcgencmd measure_temp && vcgencmd measure_clock arm && vcgencmd get_throttled
 
 # Active Cooler fan RPM & PWM cooling state
 cat /sys/class/hwmon/hwmon*/fan*_input 2>/dev/null || echo "No fan RPM sensor"
-cat /sys/class/thermal/cooling_device*/cur_state 2>/dev/null || true
 
-# Follow live service logs (verify no secrets or conversation payloads logged)
+# Follow live service logs (verify zero tokens, secrets, or transcripts logged)
 journalctl -u vex-core.service -u vex-console.service -f
 ```
 
@@ -312,33 +406,32 @@ journalctl -u vex-core.service -u vex-console.service -f
 
 ## Rollback Procedures
 
-### Roll Back from VEX 3.1 to Production VEX 3.0 (Under 60 Seconds)
-Because `~/V-XN-3.0` was never modified, rollback simply stops VEX 3.1, restores your backed-up VEX 3.0 systemd units, and starts them:
+### Roll Back from VEX 3.2 to Production VEX 3.1 (Under 60 Seconds)
+Because `~/V-XN-3.1` was never modified, rollback restores VEX 3.1 cleanly:
 
 ```bash
-# 1. Stop VEX 3.1 services (never run two core instances at once)
+# 1. Stop VEX 3.2 services (never run two core instances simultaneously)
 sudo systemctl stop vex-console.service vex-core.service
 
-# 2. Restore backed-up VEX 3.0 systemd units (or copy from ~/V-XN-3.0/vex3/deploy/)
-sudo cp ~/.config/vex/backup-vex30/vex-core.service /etc/systemd/system/vex-core.service
-sudo cp ~/.config/vex/backup-vex30/vex-console.service /etc/systemd/system/vex-console.service
+# 2. Restore backed-up VEX 3.1 systemd units
+sudo cp ~/.config/vex/backup-vex31/vex-core.service /etc/systemd/system/vex-core.service
+sudo cp ~/.config/vex/backup-vex31/vex-console.service /etc/systemd/system/vex-console.service
 
-# 3. Reload systemd and restart VEX 3.0
+# 3. Reload systemd and restart production VEX 3.1
 sudo systemctl daemon-reload
 sudo systemctl enable --now vex-core.service vex-console.service
-
-# 4. Verify VEX 3.0 is healthy
-systemctl status vex-core.service vex-console.service --no-pager
 curl -sS http://127.0.0.1:5000/api/health
 ```
-*(Optional: disable or remove the Home Assistant vocalizer automation and revert your kiosk autostart path to `~/V-XN-3.0` if updated.)*
+- **Home Assistant Rollback:** In **Settings → Voice assistants**, reassign your Echo Dot satellite back to its prior Assist pipeline, and optionally disable or delete the **VEX Astromech Conversation** integration under **Settings → Devices & Services** (your existing HA vocalizer automation and read-only monitoring remain completely unaffected).
+- *(Optional Pi cleanup: close port `5001` in `ufw` via `sudo ufw status numbered` / `sudo ufw delete <num>` while leaving `OpenSSH` intact.)*
 
-### Roll Back to Legacy Vex 2.0
+### Roll Back from VEX 3.1 to Production VEX 3.0
 ```bash
-sudo systemctl disable --now vex-console.service vex-core.service
-sudo systemctl disable --now vex-ha-monitor.timer 2>/dev/null || true
-rm -f ~/.config/autostart/vex-kiosk-1080p.desktop
-# Restart your original Vex 2.0 service or script from ~/V-XN
+sudo systemctl stop vex-console.service vex-core.service
+sudo cp ~/.config/vex/backup-vex30/vex-core.service /etc/systemd/system/vex-core.service
+sudo cp ~/.config/vex/backup-vex30/vex-console.service /etc/systemd/system/vex-console.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now vex-core.service vex-console.service
 ```
 
 ---
@@ -348,28 +441,29 @@ rm -f ~/.config/autostart/vex-kiosk-1080p.desktop
 ```text
 V-XN/
 ├── data/
-│   ├── messages.json                         # Preserved v1 personality data
-│   └── messages_m0_4.json                    # Preserved Vex 2.0/3.0/3.1 personality & chirps (read-only)
+│   ├── messages.json                                  # Preserved v1 personality data
+│   └── messages_m0_4.json                             # Preserved Vex 2.0/3.x personality & chirps (read-only)
 ├── vex2/
-│   ├── vex2.py                               # Native 480x320 SPI faceplate, touch, serial motion & display_reply sync
-│   ├── vex2_display_astromech_approved.py    # Preserved RGB565 /dev/fb1 framebuffer driver
-│   ├── ha_awareness.py                       # Preserved read-only HA interpreter & privacy exclusions
-│   └── ha_monitor/monitor.py                 # Preserved read-only HA snapshot collector
+│   ├── vex2.py                                        # Native 480x320 SPI faceplate, touch, serial motion & display_reply sync
+│   ├── vex2_display_astromech_approved.py             # Preserved RGB565 /dev/fb1 framebuffer driver
+│   ├── ha_awareness.py                                # Preserved read-only HA interpreter & privacy exclusions
+│   └── ha_monitor/monitor.py                          # Preserved read-only HA snapshot collector
 ├── vex3/
-│   ├── app.py                                # Localhost-only Flask server (telemetry, commands, conversation, vocalizer)
-│   ├── auth.py                               # Browser-origin CSRF + loopback/token command guard
-│   ├── conversation.py                       # Shared local RAM-only conversation engine & privacy filter
-│   ├── engine.py                             # Dual-mode LIVE/SIM diagnostics & conversation orchestrator
-│   ├── ha_reader.py                          # 4-state read-only HA snapshot reader (VEX_ENABLE_HA)
-│   ├── hardware.py                           # Read-only Pi 5 / Debian 13 hardware & sensor collector
-│   ├── personality_bridge.py                 # Read-only bridge over messages_m0_4.json + chirps
-│   ├── state_bus.py                          # Atomic tmpfs state bus, replay-protected command queue & acks
-│   ├── vocalizer.py                          # Independent restricted async speech adapter (ha_webhook preferred)
-│   ├── requirements.txt                      # Isolated Flask runtime dependency for vex-console.service
-│   ├── templates/ & static/                  # Dark sci-fi HUD (1920x1080, mobile & 480x320)
-│   └── deploy/                               # systemd units, tmpfiles.d, kiosk launcher & HA vocalizer templates
-├── requirements-test.txt                     # Complete test dependency set (Flask, Pillow, pyserial) for isolated venv testing
-└── tests/                                    # Complete VEX 3.0 + Patch 01 + VEX 3.1 Phase 1–5 test suite
+│   ├── app.py                                         # Localhost-only Flask console + opt-in VoiceIngressServer lifecycle
+│   ├── auth.py                                        # Browser-origin CSRF + loopback/token command guard
+│   ├── conversation.py                                # Shared local RAM-only conversation engine, echo guard & policies
+│   ├── engine.py                                      # Dual-mode LIVE/SIM diagnostics, conversation & voice orchestrator
+│   ├── ha_reader.py                                   # 4-state read-only HA snapshot reader (VEX_ENABLE_HA)
+│   ├── hardware.py                                    # Read-only Pi 5 / Debian 13 hardware & sensor collector
+│   ├── personality_bridge.py                          # Read-only bridge over messages_m0_4.json + chirps
+│   ├── state_bus.py                                   # Atomic tmpfs state bus, replay-protected command queue & acks
+│   ├── vocalizer.py                                   # Independent restricted async speech adapter (ha_webhook preferred)
+│   ├── voice_ingress.py                               # Opt-in verified-TLS, IP-allowlisted narrow voice ingress listener
+│   ├── requirements.txt                               # Isolated Flask runtime dependency for vex-console.service
+│   ├── templates/ & static/                           # Dark sci-fi HUD (1920x1080, mobile & 480x320)
+│   └── deploy/                                        # systemd units, tmpfiles.d, kiosk launcher, HA vocalizer & vex_conversation
+├── requirements-test.txt                              # Complete test dependency set (Flask, Pillow, pyserial) for isolated venv testing
+└── tests/                                             # Complete VEX 3.0 + Patch 01 + VEX 3.1 + VEX 3.2 test suite
 ```
 
 This is the Way.

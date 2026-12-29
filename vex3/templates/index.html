@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>VEX 3.1 // Astromech Diagnostics Console</title>
+  <title>VEX 3.2 // Astromech Diagnostics Console</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
 </head>
 <body data-active-tab="core" data-telemetry-mode="simulated">
@@ -42,7 +42,7 @@
               <button type="button" id="btn-telemetry-live" class="mode-sw-btn" title="Live local Raspberry Pi 5 telemetry and Vex Core state">LIVE</button>
             </div>
           </div>
-          <p class="brand-sub">DIAGNOSTICS &amp; TELEMETRY CONSOLE // V3.1</p>
+          <p class="brand-sub">DIAGNOSTICS &amp; TELEMETRY CONSOLE // V3.2</p>
         </div>
       </div>
 
@@ -423,6 +423,7 @@
                 <span class="accent-bar"></span>CONVERSATION
               </span>
               <div class="conv-hdr-meta">
+                <span id="conv-voice-pill" class="ds-badge ds-disabled" title="Hey Vex voice ingress status">VOICE: OFF</span>
                 <span id="conv-vocalizer-pill" class="ds-badge ds-disabled" title="Echo Dot vocalizer availability">SPEECH: OFF</span>
                 <span id="conv-turn-count" class="panel-meta mono-val">0/10</span>
               </div>
