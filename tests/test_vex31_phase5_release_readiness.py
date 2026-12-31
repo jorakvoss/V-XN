@@ -69,11 +69,17 @@ _FORBIDDEN_FILENAMES = frozenset(
         "awareness_state.json",
         "vocalizer.json",
         "voice_ingress.json",
+        "llm.json",
         "ha_token",
         "ha_vocalizer_secret",
         "ha_vocalizer_token",
         "ha_voice_token",
         "command_token",
+        "owner_token",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
     }
 )
 

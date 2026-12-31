@@ -1,6 +1,6 @@
-# VEX 3.2 Web Diagnostics Console — Localhost-Only Flask HUD, Vocalizer & Opt-In Voice Ingress
+# VEX 3.3 Web Diagnostics Console — Localhost-Only Flask HUD, Vocalizer, Voice Ingress & Optional Local LLM
 # Target: Raspberry Pi 5 (4GB RAM), Debian 13 (Trixie)
-# Side-by-side install in /home/pi/V-XN-3.2 (preserves production /home/pi/V-XN-3.1).
+# Side-by-side install in /home/pi/V-XN-3.3 (preserves production /home/pi/V-XN-3.2 and earlier V-XN-3.1).
 #
 # Hardware & network isolation:
 #   - Does NOT join `dialout` or `input` groups; never touches ESP32 serial,
@@ -10,11 +10,14 @@
 #   - Optional vocalizer reads ~/.config/vex/vocalizer.json (chmod 600).
 #   - Optional narrow Voice Ingress (disabled by default) reads ~/.config/vex/voice_ingress.json
 #     (chmod 600, verified TLS on port 5001, IP-allowlisted to HA host only).
+#   - Optional local Ollama LLM (disabled by default) reads ~/.config/vex/llm.json (chmod 600)
+#     over the existing persistent vex-ollama-tunnel.service (http://127.0.0.1:11435).
+#   - Optional temporary Boss Mode lease requires dedicated ~/.config/vex/owner_token (chmod 600).
 #
 # Install to /etc/systemd/system/vex-console.service and replace `pi` / paths as needed.
 
 [Unit]
-Description=VEX 3.2 Astromech Diagnostics Console (Flask Web UI, Vocalizer & Voice Ingress)
+Description=VEX 3.3 Astromech Diagnostics Console (Flask Web UI, Vocalizer, Voice Ingress & Local LLM)
 After=network.target vex-core.service
 Wants=vex-core.service
 
@@ -23,7 +26,7 @@ Type=simple
 User=pi
 Group=pi
 SupplementaryGroups=video
-WorkingDirectory=/home/pi/V-XN-3.2
+WorkingDirectory=/home/pi/V-XN-3.3
 Environment="PYTHONUNBUFFERED=1"
 Environment="VEX_HOST=127.0.0.1"
 Environment="VEX_PORT=5000"
@@ -31,19 +34,22 @@ Environment="VEX_MODE=live"
 Environment="VEX_ENABLE_HA=true"
 Environment="VEX_STATE_DIR=/run/vex"
 Environment="VEX_DEBUG=false"
-# Optional: point read-only HA snapshot paths at existing VEX 3.1 / 3.0 / 2.0 monitor files:
-# Environment="VEX_HA_STATUS_FILE=/home/pi/V-XN-3.1/vex2/ha_monitor/status.json"
-# Environment="VEX_HA_MEMORY_FILE=/home/pi/V-XN-3.1/vex2/ha_monitor/awareness_state.json"
-# Optional: override local vocalizer or voice ingress config paths / global kill-switches:
+# Optional: point read-only HA snapshot paths at existing VEX 3.2 / 3.1 / 3.0 / 2.0 monitor files:
+# Environment="VEX_HA_STATUS_FILE=/home/pi/V-XN-3.2/vex2/ha_monitor/status.json"
+# Environment="VEX_HA_MEMORY_FILE=/home/pi/V-XN-3.2/vex2/ha_monitor/awareness_state.json"
+# Optional: override local vocalizer, voice ingress, LLM, or owner-token paths / global kill-switches:
 # Environment="VEX_VOCALIZER_CONFIG=/home/pi/.config/vex/vocalizer.json"
 # Environment="VEX_ENABLE_SPEECH=false"
 # Environment="VEX_VOICE_INGRESS_CONFIG=/home/pi/.config/vex/voice_ingress.json"
 # Environment="VEX_ENABLE_VOICE_INGRESS=false"
+# Environment="VEX_LLM_CONFIG=/home/pi/.config/vex/llm.json"
+# Environment="VEX_ENABLE_LLM=false"
+# Environment="VEX_OWNER_TOKEN_FILE=/home/pi/.config/vex/owner_token"
 RuntimeDirectory=vex
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 UMask=0027
-ExecStart=/home/pi/V-XN-3.2/vex3/.venv/bin/python /home/pi/V-XN-3.2/vex3/app.py --host ${VEX_HOST} --port ${VEX_PORT} --mode ${VEX_MODE} --state-dir ${VEX_STATE_DIR}
+ExecStart=/home/pi/V-XN-3.3/vex3/.venv/bin/python /home/pi/V-XN-3.3/vex3/app.py --host ${VEX_HOST} --port ${VEX_PORT} --mode ${VEX_MODE} --state-dir ${VEX_STATE_DIR}
 Restart=on-failure
 RestartSec=3
 StartLimitBurst=5

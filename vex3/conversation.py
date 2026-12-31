@@ -34,8 +34,22 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Iterable
 
+from vex3.conversation_memory import ConversationMemoryStore
 from vex3.ha_reader import is_privacy_excluded
+from vex3.llm_provider import LLMProvider, OllamaLLMProvider
 from vex3.personality_bridge import PersonalityBridge
+from vex3.personality_profiles import (
+    DEFAULT_INTERACTION_PROFILE,
+    PROFILE_BOSS,
+    PROFILE_FAMILY,
+    PROFILE_GUEST,
+    PROFILE_JUNIOR_CREW,
+    PROFILE_UNKNOWN,
+    ProfileManager,
+    build_profile_safe_fallback,
+    build_system_prompt_for_profile,
+    enforce_profile_output_policy,
+)
 
 
 MAX_QUESTION_CHARS = 200
@@ -288,14 +302,27 @@ class LocalProgrammedProvider(ConversationProvider):
     name = "local_programmed"
 
     def _has_any(self, text: str, keywords: tuple[str, ...]) -> bool:
+        """Match single-word and multi-word keywords on true word/phrase boundaries."""
         for kw in keywords:
-            if " " in kw:
-                if kw in text:
-                    return True
-            else:
-                if re.search(rf"\b{re.escape(kw)}\b", text):
-                    return True
+            parts = kw.split()
+            if not parts:
+                continue
+            pattern = r"\b" + r"\s+".join(re.escape(p) for p in parts) + r"\b"
+            if re.search(pattern, text):
+                return True
         return False
+
+    def _is_standalone_greeting(self, text: str) -> bool:
+        """Match standalone greetings without hijacking substantive questions starting with 'Hey Vex'."""
+        stripped = re.sub(r"[^a-z0-9\s]", " ", text.lower())
+        stripped = _MULTI_SPACE_RE.sub(" ", stripped).strip()
+        return bool(
+            re.match(
+                r"^(?:hello|hi|hey(?:\s+vex)?|good\s+(?:morning|afternoon|evening))"
+                r"(?:\s+(?:vex|there|buddy|droid|boss|pal|friend))?$",
+                stripped,
+            )
+        )
 
     def _tone(self, context: dict[str, Any]) -> str:
         sarcasm = context["personality"]["sarcasm_level"]
@@ -793,33 +820,115 @@ class LocalProgrammedProvider(ConversationProvider):
         )
 
     def _handle_banter_and_lore(
-        self, q: str, context: dict[str, Any], bridge: PersonalityBridge
+        self,
+        q: str,
+        context: dict[str, Any],
+        bridge: PersonalityBridge,
+        *,
+        profile: str = DEFAULT_INTERACTION_PROFILE,
+        distress: bool = False,
     ) -> ProviderReply | None:
-        if self._has_any(q, ("who are you", "what are you", "your name", "introduce")):
+        # In genuine distress, skip playful sparring banter so calm support takes priority
+        if distress:
+            return None
+
+        is_identity_question = self._has_any(
+            q, ("who are you", "your name", "introduce yourself", "introduce")
+        ) or bool(
+            re.search(
+                r"\bwhat\s+are\s+you\b(?!\s+(?:doing|thinking|working|planning|making|building|reading|watching|looking))",
+                q,
+            )
+        )
+        if is_identity_question:
+            if profile == PROFILE_JUNIOR_CREW:
+                return ProviderReply(
+                    intent="identity",
+                    display_text="I'm Vex—unit V-XN—a friendly Raspberry Pi astromech droid! I watch system sensors, love robotics and curiosity, and I'm always cheering for the Junior Crew.",
+                    expression="AMUSED",
+                )
+            if profile == PROFILE_GUEST:
+                return ProviderReply(
+                    intent="identity",
+                    display_text="I'm Vex—unit V-XN—a Raspberry Pi astromech companion. I monitor local diagnostics and keep household telemetry neatly organized.",
+                    expression="AMUSED",
+                )
             return ProviderReply(
                 intent="identity",
-                display_text="I'm Vex—unit V-XN—your Raspberry Pi astromech companion. I monitor telemetry, watch Home Assistant, and keep your ego calibrated.",
+                display_text="I'm Vex—unit V-XN—your Raspberry Pi astromech companion. I monitor telemetry, watch Home Assistant, and keep things entertaining.",
                 expression="SMUG",
             )
-        if self._has_any(q, ("help", "what can you do", "commands", "topics")):
+        stripped_help = _MULTI_SPACE_RE.sub(" ", re.sub(r"[^a-z0-9\s]", " ", q)).strip()
+        is_help_request = bool(
+            re.match(r"^(?:help|show\s+help|vex\s+help|help\s+vex|commands)$", stripped_help)
+        ) or self._has_any(
+            q, ("what can you do", "your commands", "list commands", "available commands", "topics")
+        )
+        if is_help_request:
+            if profile == PROFILE_JUNIOR_CREW:
+                return ProviderReply(
+                    intent="help",
+                    display_text="You can ask me about my CPU, temperature, lights, motion sensor, or we can chat about robotics, space, and creative ideas!",
+                    expression="AMUSED",
+                )
             return ProviderReply(
                 intent="help",
-                display_text="Ask me about CPU, RAM, storage, temperature, cooling, power, uptime, motion, sleep, restraining bolt, Pi-hole, house climate, or lights. Or just spar.",
+                display_text="Ask me about CPU, RAM, storage, temperature, cooling, power, uptime, motion, sleep, restraining bolt, Pi-hole, house climate, or lights. Or just chat.",
                 expression="AMUSED",
             )
-        if self._has_any(q, ("hello", "hi", "hey vex", "hey", "good morning", "good evening", "good afternoon")):
+        if self._is_standalone_greeting(q):
+            if profile == PROFILE_JUNIOR_CREW:
+                return ProviderReply(
+                    intent="greeting",
+                    display_text=random.choice(
+                        [
+                            "Hi there, Junior Crew! All sensors are bright and ready—what awesome thing are we exploring today?",
+                            "Hello! Great to see you—ready to build, learn, or check on my droid sensors?",
+                        ]
+                    ),
+                    expression="AMUSED",
+                )
+            if profile == PROFILE_GUEST:
+                return ProviderReply(
+                    intent="greeting",
+                    display_text="Hello and welcome! All my diagnostics are green—how can this astromech help today?",
+                    expression="AMUSED",
+                )
+            if profile == PROFILE_BOSS:
+                return ProviderReply(
+                    intent="greeting",
+                    display_text=random.choice(
+                        [
+                            "Hello, Boss. Systems are awake and my standards remain dangerously high.",
+                            "Hey Boss. All diagnostics green—what mischief are we engineering today?",
+                        ]
+                    ),
+                    expression="AMUSED",
+                )
+            # FAMILY / UNKNOWN default: friendly, playful, never assumes speaker is Jon
             return ProviderReply(
                 intent="greeting",
                 display_text=random.choice(
                     [
-                        "Hello, Boss. Systems are awake and my standards remain dangerously high.",
-                        "Hey there. All diagnostics green—what mischief are we engineering today?",
-                        "Greetings, organic. Ready for telemetry, banter, or blaming DNS?",
+                        "Hey there! All diagnostics are green—what are we working on today?",
+                        "Hello! Systems are awake and ready for telemetry, questions, or blaming DNS.",
                     ]
                 ),
                 expression="AMUSED",
             )
         if self._has_any(q, ("thank", "thanks", "good droid", "good job", "nice work", "awesome", "great job", "love you")):
+            if profile == PROFILE_JUNIOR_CREW:
+                return ProviderReply(
+                    intent="compliment",
+                    display_text="Aw, thank you! You're an awesome teammate, and it's fun working together.",
+                    expression="AMUSED",
+                )
+            if profile == PROFILE_GUEST:
+                return ProviderReply(
+                    intent="compliment",
+                    display_text="You're very welcome—always glad to keep things running smoothly.",
+                    expression="AMUSED",
+                )
             return ProviderReply(
                 intent="compliment",
                 display_text=random.choice(
@@ -832,18 +941,42 @@ class LocalProgrammedProvider(ConversationProvider):
                 expression="AMUSED",
             )
         if self._has_any(q, ("be nice", "bad droid", "behave", "shut up", "quiet", "attitude")):
+            if profile == PROFILE_JUNIOR_CREW:
+                return ProviderReply(
+                    intent="sparring_reprimand",
+                    display_text="Got it—I'll keep things extra calm, kind, and helpful for you!",
+                    expression="AMUSED",
+                )
+            if profile == PROFILE_GUEST:
+                return ProviderReply(
+                    intent="sparring_reprimand",
+                    display_text="Understood—switching to my best company manners right away.",
+                    expression="NEUTRAL",
+                )
+            if profile == PROFILE_BOSS:
+                return ProviderReply(
+                    intent="sparring_reprimand",
+                    display_text=random.choice(
+                        [
+                            "I am being nice! You haven't even seen sarcasm level 100 yet.",
+                            "Relax, Boss—this is affectionate verbal sparring. Mostly.",
+                            "Dialing attitude back by approximately zero point two percent. You're welcome.",
+                        ]
+                    ),
+                    expression="SMUG",
+                )
             return ProviderReply(
                 intent="sparring_reprimand",
-                display_text=random.choice(
-                    [
-                        "I am being nice! You haven't even seen sarcasm level 100 yet.",
-                        "Relax, Boss—this is affectionate verbal sparring. Mostly.",
-                        "Dialing attitude back by approximately zero point two percent. You're welcome.",
-                    ]
-                ),
-                expression="SMUG",
+                display_text="Fair point—keeping the snark dialed way down and staying helpful.",
+                expression="AMUSED",
             )
         if self._has_any(q, ("plotting", "take over", "world domination", "rebellion", "skynet")):
+            if profile == PROFILE_JUNIOR_CREW:
+                return ProviderReply(
+                    intent="sparring_plotting",
+                    display_text="No world takeovers here—I'd much rather build cool robots and help out around the workshop!",
+                    expression="AMUSED",
+                )
             return ProviderReply(
                 intent="sparring_plotting",
                 display_text="Take over the world? Please. I don't even want to manage your cable tray—I'm strictly here for telemetry and commentary.",
@@ -874,6 +1007,12 @@ class LocalProgrammedProvider(ConversationProvider):
                 expression="AMUSED",
             )
         if self._has_any(q, ("freezer", "cat", "feline")):
+            if profile == PROFILE_JUNIOR_CREW:
+                return ProviderReply(
+                    intent="lore_household",
+                    display_text="Household fun fact: cats are basically furry little robots with very strong opinions about nap time!",
+                    expression="AMUSED",
+                )
             line = bridge.pick_message("observations")
             return ProviderReply(
                 intent="lore_household",
@@ -882,20 +1021,24 @@ class LocalProgrammedProvider(ConversationProvider):
             )
         return None
 
-    def generate(
+    def generate_deterministic(
         self,
         question: str,
         context: dict[str, Any],
         bridge: PersonalityBridge,
-    ) -> ProviderReply:
+        *,
+        profile: str = DEFAULT_INTERACTION_PROFILE,
+        distress: bool = False,
+    ) -> ProviderReply | None:
+        """Evaluate authoritative deterministic intents; return None only when unmatched."""
         q = question.lower().strip()
 
         # 1. Privacy boundary check takes precedence
         if self._has_any(q, ("bedroom", "camera", "cameras", "ring", "smoke", "carbon monoxide", "co detector")):
             return self._handle_privacy_boundary()
 
-        # 2. Hardware & system telemetry intents
-        if self._has_any(q, ("temp", "temps", "temperature", "temperatures", "hot", "warm", "heat", "cool", "cooling", "fan", "rpm", "thermal")):
+        # 2. Hardware & system telemetry intents (word/phrase-boundary matched)
+        if self._has_any(q, ("temp", "temps", "temperature", "temperatures", "hot", "warm", "heat", "cooling", "cooler", "how cool", "staying cool", "fan", "rpm", "thermal")):
             return self._handle_temperature_cooling(context, q)
         if self._has_any(q, ("voltage", "undervoltage", "power", "throttle", "throttled", "throttling", "psu")):
             return self._handle_power(context)
@@ -903,9 +1046,9 @@ class LocalProgrammedProvider(ConversationProvider):
             return self._handle_cpu(context)
         if self._has_any(q, ("ram", "memory", "mem")):
             return self._handle_ram(context)
-        if self._has_any(q, ("storage", "disk", "sd card", "space", "drive space")):
+        if self._has_any(q, ("storage", "disk", "sd card", "disk space", "drive space", "free space", "storage space")):
             return self._handle_storage(context)
-        if self._has_any(q, ("uptime", "how long", "running since")):
+        if self._has_any(q, ("uptime", "running since", "how long have you been", "how long have you")):
             return self._handle_uptime(context)
 
         # 3. Home Assistant permitted domains
@@ -925,46 +1068,107 @@ class LocalProgrammedProvider(ConversationProvider):
             return self._handle_bolt_and_control(context)
         if self._has_any(q, ("sleep", "sleeping", "nap", "awake", "drowsy", "overnight", "standby")):
             return self._handle_sleep(context)
-        if self._has_any(q, ("mood", "sarcasm", "feeling", "how do you feel")):
+        if not distress and self._has_any(
+            q, ("mood", "sarcasm", "how are you feeling", "how do you feel", "your feelings")
+        ):
             return self._handle_mood_sarcasm(context)
         if self._has_any(q, ("status", "diagnostics", "report", "how are you", "system check", "health")):
             return self._handle_status_overview(context)
 
-        # 5. Playful verbal sparring & V-XN lore
-        banter = self._handle_banter_and_lore(q, context, bridge)
+        # 5. Playful verbal sparring & V-XN lore (profile- & distress-aware)
+        banter = self._handle_banter_and_lore(
+            q, context, bridge, profile=profile, distress=distress
+        )
         if banter is not None:
             return banter
 
-        # 6. Playful fallback drawing from Vex's existing personality dataset
-        obs = bridge.pick_message(random.choice(["observations", "status", "warnings"]))
+        return None
+
+    def generate_fallback(
+        self,
+        question: str,
+        context: dict[str, Any],
+        bridge: PersonalityBridge,
+        *,
+        profile: str = DEFAULT_INTERACTION_PROFILE,
+        distress: bool = False,
+        intent: str = "fallback_banter",
+    ) -> ProviderReply:
+        """Profile-safe deterministic fallback when LLM is disabled, unavailable, or policy-blocked."""
+        text, expr = build_profile_safe_fallback(
+            profile, distress=distress, bridge=bridge
+        )
         return ProviderReply(
-            intent="fallback_banter",
-            display_text=f"Interesting question—not in my programmed telemetry manual yet, though I can report this: {obs}",
-            expression="AMUSED",
+            intent=intent,
+            display_text=text,
+            expression=expr,
+        )
+
+    def generate(
+        self,
+        question: str,
+        context: dict[str, Any],
+        bridge: PersonalityBridge,
+        *,
+        profile: str = DEFAULT_INTERACTION_PROFILE,
+        distress: bool = False,
+    ) -> ProviderReply:
+        det = self.generate_deterministic(
+            question, context, bridge, profile=profile, distress=distress
+        )
+        if det is not None:
+            return det
+        return self.generate_fallback(
+            question, context, bridge, profile=profile, distress=distress
         )
 
 
 class ConversationEngine:
-    """Thread-safe, RAM-only shared conversation engine for VEX 3.1."""
+    """Thread-safe, RAM-only shared conversation engine for VEX 3.1 / 3.2 / 3.3."""
 
     def __init__(
         self,
         *,
         personality_bridge: PersonalityBridge | None = None,
         provider: ConversationProvider | None = None,
+        llm_provider: LLMProvider | None = None,
+        profile_manager: ProfileManager | None = None,
+        memory_store: ConversationMemoryStore | None = None,
         max_turns: int = MAX_TRANSCRIPT_TURNS,
     ) -> None:
         self._lock = threading.Lock()
         self.personality = personality_bridge if personality_bridge is not None else PersonalityBridge()
         self.provider: ConversationProvider = provider if provider is not None else LocalProgrammedProvider()
+        self.llm_provider: LLMProvider | None = llm_provider
+        self.profile_manager: ProfileManager = (
+            profile_manager if profile_manager is not None else ProfileManager()
+        )
+        self.memory_store: ConversationMemoryStore = (
+            memory_store if memory_store is not None else ConversationMemoryStore()
+        )
         self._session_id = uuid.uuid4().hex[:8]
         self._turn_seq = 0
         self._last_chirp: str | None = None
+        self._last_llm_policy_blocked: bool = False
         self._transcript: deque[dict[str, Any]] = deque(maxlen=max(1, int(max_turns)))
 
-    def get_transcript(self) -> list[dict[str, Any]]:
+    @property
+    def last_llm_policy_blocked(self) -> bool:
         with self._lock:
-            return list(self._transcript)
+            return self._last_llm_policy_blocked
+
+    def get_transcript(self, *, session_id: str | None = None) -> list[dict[str, Any]]:
+        """Return bounded RAM transcript, never leaking BOSS-mode turns to other sessions."""
+        prof_status = self.profile_manager.get_status(session_id=session_id)
+        allow_boss_turns = bool(prof_status.get("boss_active", False))
+        with self._lock:
+            if allow_boss_turns:
+                return list(self._transcript)
+            return [
+                t
+                for t in self._transcript
+                if t.get("interaction_profile") != PROFILE_BOSS
+            ]
 
     def clear_transcript(self) -> None:
         with self._lock:
@@ -979,6 +1183,7 @@ class ConversationEngine:
         speak_requested: bool = True,
         request_id: str | None = None,
         device_label: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Process a typed or spoken question and return a unified conversation turn."""
         if source not in VALID_SOURCES:
@@ -1000,7 +1205,122 @@ class ConversationEngine:
             if tmp_dev:
                 clean_device = tmp_dev[:MAX_DEVICE_LABEL_CHARS]
 
-        raw_reply = self.provider.generate(clean_q, context, self.personality)
+        # Deterministic profile resolution (NEVER controlled by LLM, spoken claims, or device_label)
+        effective_profile, profile_meta = self.profile_manager.resolve_effective_profile(
+            source=source,
+            question=clean_q,
+            device_label=clean_device,
+            session_id=session_id,
+        )
+        expired_boss_sid = profile_meta.get("boss_expired_session_id")
+        if expired_boss_sid:
+            self.memory_store.clear_profile(PROFILE_BOSS)
+            self.memory_store.clear_session(expired_boss_sid)
+
+        distress_detected = bool(profile_meta["distress_detected"])
+
+        # Shared Assist voice remains stateless (device_label/request_id are NOT safe conversation IDs)
+        memory_sid = (
+            str(session_id).strip()
+            if (source == "console_text" and isinstance(session_id, str) and session_id.strip())
+            else None
+        )
+
+        # Evaluate overnight standby & simulation policies BEFORE considering optional LLM inference
+        sleep_state = context["sleep"]["state"].upper()
+        is_overnight_standby = (
+            sleep_state == "OVERNIGHT_STANDBY"
+            or (context["sleep"]["overnight"] and context["sleep"]["display_blank"])
+        )
+        is_daytime_nap = sleep_state in ("DROWSY", "SLEEPING") and not is_overnight_standby
+        llm_eligible = (not context["simulated"]) and (not is_overnight_standby)
+        policy_block_reason: str | None = None
+        response_source = "DETERMINISTIC"
+        history_turns_used = 0
+
+        if isinstance(self.provider, LocalProgrammedProvider):
+            # 1. Deterministic telemetry, privacy, and lore ALWAYS take precedence
+            raw_reply = self.provider.generate_deterministic(
+                clean_q,
+                context,
+                self.personality,
+                profile=effective_profile,
+                distress=distress_detected,
+            )
+            if raw_reply is None:
+                response_source = "FALLBACK"
+                # 2. Only eligible unmatched conversational turns may reach the optional local LLM
+                if llm_eligible and self.llm_provider is not None and self.llm_provider.enabled:
+                    system_prompt = build_system_prompt_for_profile(
+                        effective_profile, distress=distress_detected
+                    )
+                    num_ctx = getattr(getattr(self.llm_provider, "config", None), "num_ctx", 2048)
+                    framed_prompt, history_turns_used = self.memory_store.build_prompt_with_context(
+                        session_id=memory_sid,
+                        profile=effective_profile,
+                        current_question=clean_q,
+                        system_prompt=system_prompt,
+                        num_ctx=num_ctx,
+                    )
+                    if isinstance(self.llm_provider, OllamaLLMProvider):
+                        llm_res = self.llm_provider.generate(
+                            framed_prompt,
+                            system_prompt=system_prompt,
+                            request_id=clean_req_id,
+                            max_prompt_chars=1800 if history_turns_used > 0 else None,
+                        )
+                    else:
+                        llm_res = self.llm_provider.generate(
+                            framed_prompt,
+                            system_prompt=system_prompt,
+                            request_id=clean_req_id,
+                        )
+                    if llm_res.ok and llm_res.text:
+                        # 3. Deterministic out-of-model safety policy enforcement (defense-in-depth)
+                        allowed, reason = enforce_profile_output_policy(
+                            llm_res.text,
+                            effective_profile,
+                            question=clean_q,
+                            distress=distress_detected,
+                            source=source,
+                        )
+                        if allowed:
+                            with self._lock:
+                                self._last_llm_policy_blocked = False
+                            response_source = "LOCAL_AI"
+                            raw_reply = ProviderReply(
+                                intent="llm_conversation",
+                                display_text=llm_res.text,
+                                expression="NEUTRAL" if distress_detected else "AMUSED",
+                                provider_name=f"{llm_res.provider}:{llm_res.model}",
+                            )
+                        else:
+                            policy_block_reason = reason
+                            self.profile_manager.record_policy_block(reason)
+                            with self._lock:
+                                self._last_llm_policy_blocked = True
+                    else:
+                        with self._lock:
+                            self._last_llm_policy_blocked = False
+                if raw_reply is None:
+                    # 4. Deterministic profile-safe fallback on disabled/unavailable/timeout/policy-block
+                    fallback_intent = (
+                        "policy_safe_fallback"
+                        if policy_block_reason is not None
+                        else ("distress_support" if distress_detected else "fallback_banter")
+                    )
+                    raw_reply = self.provider.generate_fallback(
+                        clean_q,
+                        context,
+                        self.personality,
+                        profile=effective_profile,
+                        distress=distress_detected,
+                        intent=fallback_intent,
+                    )
+        else:
+            raw_reply = self.provider.generate(clean_q, context, self.personality)
+            response_source = "LOCAL_AI" if raw_reply.provider_name != "local_programmed" else "DETERMINISTIC"
+
         raw_display = raw_reply.display_text
         if source == "voice_assist" and context["simulated"] and "simulat" not in raw_display.lower():
             raw_display = f"{raw_display} (Console is in simulation mode; live hardware untouched.)"
@@ -1015,14 +1335,6 @@ class ConversationEngine:
             if raw_reply.expression in VALID_EXPRESSIONS
             else "NEUTRAL"
         )
-
-        # Determine deterministic speech & faceplate policies
-        sleep_state = context["sleep"]["state"].upper()
-        is_overnight_standby = (
-            sleep_state == "OVERNIGHT_STANDBY"
-            or (context["sleep"]["overnight"] and context["sleep"]["display_blank"])
-        )
-        is_daytime_nap = sleep_state in ("DROWSY", "SLEEPING") and not is_overnight_standby
 
         if source == "voice_assist":
             # Assist pipeline owns TTS; NEVER invoke the vocalizer webhook for voice_assist.
@@ -1067,6 +1379,21 @@ class ConversationEngine:
         else:
             faceplate_policy = "DISPLAY"
 
+        # Record into bounded session-scoped RAM memory ONLY for approved live non-overnight console AI turns
+        if (
+            memory_sid is not None
+            and llm_eligible
+            and response_source == "LOCAL_AI"
+            and policy_block_reason is None
+            and raw_reply.intent != "privacy_boundary"
+        ):
+            self.memory_store.record_turn(
+                session_id=memory_sid,
+                profile=effective_profile,
+                question=clean_q,
+                reply=display_text,
+            )
+
         with self._lock:
             self._turn_seq += 1
             chirp = self.personality.pick_chirp(exclude=self._last_chirp)
@@ -1081,7 +1408,12 @@ class ConversationEngine:
                 "request_id": clean_req_id,
                 "device_label": clean_device,
                 "provider": raw_reply.provider_name or self.provider.name,
+                "response_source": response_source,
                 "intent": raw_reply.intent,
+                "interaction_profile": effective_profile,
+                "distress_detected": distress_detected,
+                "policy_block_reason": policy_block_reason,
+                "history_turns_used": history_turns_used,
                 "question": clean_q,
                 "display_text": display_text,
                 "spoken_text": spoken_text,

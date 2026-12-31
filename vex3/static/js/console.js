@@ -165,10 +165,28 @@
     btnSarcasmDown: document.getElementById("btn-sarcasm-down"),
     btnSarcasmUp: document.getElementById("btn-sarcasm-up"),
 
-    // Conversation & Vocalizer (VEX 3.1 / 3.2)
+    // Conversation & Vocalizer (VEX 3.1 / 3.2 / 3.3)
+    convLlmPill: document.getElementById("conv-llm-pill"),
+    convProfilePill: document.getElementById("conv-profile-pill"),
     convVoicePill: document.getElementById("conv-voice-pill"),
     convVocalizerPill: document.getElementById("conv-vocalizer-pill"),
     convTurnCount: document.getElementById("conv-turn-count"),
+    diagLlmModel: document.getElementById("diag-llm-model"),
+    diagLlmLatency: document.getElementById("diag-llm-latency"),
+    diagLlmOk: document.getElementById("diag-llm-ok"),
+    diagLlmFb: document.getElementById("diag-llm-fb"),
+    diagLlmBlocks: document.getElementById("diag-llm-blocks"),
+    diagMemTurns: document.getElementById("diag-mem-turns"),
+    profileSelect: document.getElementById("profile-select"),
+    btnBossOpen: document.getElementById("btn-boss-open"),
+    bossLeaseBar: document.getElementById("boss-lease-bar"),
+    bossCountdown: document.getElementById("boss-countdown"),
+    btnBossRevoke: document.getElementById("btn-boss-revoke"),
+    bossAuthBar: document.getElementById("boss-auth-bar"),
+    bossTokenInput: document.getElementById("boss-token-input"),
+    bossDurationSelect: document.getElementById("boss-duration-select"),
+    btnBossUnlock: document.getElementById("btn-boss-unlock"),
+    btnBossCancel: document.getElementById("btn-boss-cancel"),
     convHistory: document.getElementById("conv-history"),
     convProgressLed: document.getElementById("conv-progress-led"),
     convProgressText: document.getElementById("conv-progress-text"),
@@ -756,7 +774,8 @@
       dom.statusMsg.classList.add("msg-flash");
     }
 
-    // Conversation, Voice Input & Vocalizer status (VEX 3.1 / 3.2)
+    // Conversation, Local AI, Profile, Voice Input & Vocalizer status (VEX 3.1 / 3.2 / 3.3)
+    renderLlmAndProfileStatus(data.llm, data.interaction_profile, data.conversation_memory);
     renderVoiceIngressStatus(data.voice_input);
     renderVocalizerStatus(data.vocalizer, sleep, isLive);
     renderConversation(data.conversation);
@@ -867,6 +886,88 @@
         : "Speech output muted by operator");
   }
 
+  function formatProfileLabel(rawProfile) {
+    const p = String(rawProfile || "UNKNOWN").toUpperCase();
+    return p === "JUNIOR_CREW" ? "JUNIOR CREW" : p;
+  }
+
+  function formatCountdown(seconds) {
+    const total = Math.max(0, Math.ceil(Number(seconds) || 0));
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+
+  function renderLlmAndProfileStatus(llm, prof, mem) {
+    const ai = llm || { enabled: false, display_state: "OFF" };
+    const displayState = String(ai.display_state || (ai.enabled ? "READY" : "OFF")).toUpperCase();
+
+    if (dom.convLlmPill) {
+      let badgeKind = "DISABLED";
+      if (displayState === "READY" || displayState === "ACTIVE") badgeKind = "LIVE";
+      else if (displayState === "BUSY" || displayState === "TIMEOUT" || displayState === "FALLBACK") badgeKind = "STALE";
+      else if (displayState === "OFFLINE" || displayState === "POLICY BLOCKED") badgeKind = "UNAVAILABLE";
+      setDataBadge(dom.convLlmPill, badgeKind, `LLM: ${displayState}`);
+      dom.convLlmPill.title = ai.enabled
+        ? `Local LLM (${ai.model || "ollama"}) — ${displayState}`
+        : (ai.last_error || "Optional local LLM provider disabled");
+    }
+
+    const pInfo = prof || { active_profile: "UNKNOWN", boss_active: false, boss_expires_in_s: null, policy_blocks: 0 };
+    const activeProf = String(pInfo.active_profile || "UNKNOWN").toUpperCase();
+    const profLabel = formatProfileLabel(activeProf);
+
+    if (dom.convProfilePill) {
+      const pKind = activeProf === "BOSS"
+        ? "UNAVAILABLE"
+        : (activeProf === "JUNIOR_CREW" || activeProf === "FAMILY" ? "LIVE" : "SIMULATED");
+      setDataBadge(dom.convProfilePill, pKind, profLabel);
+      dom.convProfilePill.title = activeProf === "BOSS"
+        ? "Authenticated temporary Boss Mode lease active for this console session only"
+        : `Active interaction profile: ${profLabel} (shared voice satellites remain family-safe)`;
+    }
+
+    if (dom.diagLlmModel) {
+      dom.diagLlmModel.textContent = ai.enabled && ai.model ? ai.model : "NONE";
+    }
+    if (dom.diagLlmLatency) {
+      dom.diagLlmLatency.textContent = ai.last_latency_ms != null ? `${ai.last_latency_ms}ms` : "--ms";
+    }
+    if (dom.diagLlmOk) {
+      dom.diagLlmOk.textContent = String(ai.requests_succeeded ?? 0);
+    }
+    if (dom.diagLlmFb) {
+      dom.diagLlmFb.textContent = String(ai.fallbacks ?? 0);
+    }
+    if (dom.diagLlmBlocks) {
+      dom.diagLlmBlocks.textContent = String(ai.policy_blocks ?? pInfo.policy_blocks ?? 0);
+    }
+    if (dom.diagMemTurns) {
+      const m = mem || { turns_used: 0, max_turns: 4 };
+      dom.diagMemTurns.textContent = `${m.turns_used ?? 0}/${m.max_turns ?? 4}`;
+    }
+
+    const bossActive = Boolean(pInfo.boss_active);
+    if (dom.profileSelect) {
+      dom.profileSelect.hidden = bossActive;
+      if (!bossActive && ["UNKNOWN", "FAMILY", "JUNIOR_CREW", "GUEST"].includes(activeProf)) {
+        dom.profileSelect.value = activeProf;
+      }
+    }
+    if (dom.btnBossOpen) {
+      dom.btnBossOpen.hidden = bossActive;
+    }
+    if (dom.bossLeaseBar) {
+      dom.bossLeaseBar.hidden = !bossActive;
+    }
+    if (dom.bossCountdown && bossActive) {
+      dom.bossCountdown.textContent = `BOSS ${formatCountdown(pInfo.boss_expires_in_s)}`;
+    }
+    if (bossActive && dom.bossAuthBar) {
+      dom.bossAuthBar.hidden = true;
+    }
+  }
+
   function renderVoiceIngressStatus(voiceInput) {
     if (!dom.convVoicePill) return;
     const vi = voiceInput || {};
@@ -962,7 +1063,7 @@
     const fpParts = turns.map((t) => {
       const fpSt = t.faceplate_ack ? t.faceplate_ack.status : "";
       const spSt = t.speech ? t.speech.status : "";
-      return `${t.turn_id}|${t.source || "console_text"}|${fpSt}|${spSt}|${t.core_synced ? 1 : 0}`;
+      return `${t.turn_id}|${t.source || "console_text"}|${t.response_source || "DETERMINISTIC"}|${t.interaction_profile || "UNKNOWN"}|${fpSt}|${spSt}|${t.core_synced ? 1 : 0}`;
     });
     const nextFingerprint = fpParts.join(";");
     if (nextFingerprint === state.renderedConvFingerprint) return;
@@ -1025,6 +1126,33 @@
         exprEl.textContent = turn.expression;
         aTags.appendChild(exprEl);
       }
+
+      // Response source badge: DETERMINISTIC | LOCAL AI | FALLBACK
+      const respSrcRaw = String(turn.response_source || "DETERMINISTIC").toUpperCase();
+      const respEl = document.createElement("span");
+      if (respSrcRaw === "LOCAL_AI") {
+        respEl.className = "conv-resp-badge conv-resp-ai";
+        respEl.textContent = "LOCAL AI";
+        respEl.title = `Generated by ${turn.provider || "local LLM"}`;
+      } else if (respSrcRaw === "FALLBACK") {
+        respEl.className = "conv-resp-badge conv-resp-fb";
+        respEl.textContent = "FALLBACK";
+        respEl.title = turn.policy_block_reason
+          ? `Policy fallback (${turn.policy_block_reason})`
+          : "Deterministic fallback reply";
+      } else {
+        respEl.className = "conv-resp-badge conv-resp-det";
+        respEl.textContent = "DETERMINISTIC";
+        respEl.title = "Authoritative deterministic VEX reply";
+      }
+      aTags.appendChild(respEl);
+
+      // Active profile tag for the turn
+      const turnProf = String(turn.interaction_profile || "UNKNOWN").toUpperCase();
+      const profEl = document.createElement("span");
+      profEl.className = turnProf === "BOSS" ? "conv-prof-badge conv-prof-boss" : "conv-prof-badge";
+      profEl.textContent = formatProfileLabel(turnProf);
+      aTags.appendChild(profEl);
 
       const aText = document.createElement("span");
       aText.className = "conv-a-text";
@@ -1506,6 +1634,98 @@
         const sleep = state.latest?.sleep || {};
         const isLive = state.latest?.meta?.telemetry_mode === "live";
         renderVocalizerStatus(voc, sleep, isLive);
+      });
+    }
+
+    // Family-safe profile selector (clears session conversation memory)
+    if (dom.profileSelect) {
+      dom.profileSelect.addEventListener("change", async () => {
+        const chosen = dom.profileSelect.value;
+        try {
+          const res = await fetch("/api/profile", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ profile: chosen }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            setConvProgress("red", data.error || `Profile change rejected (HTTP ${res.status})`);
+            return;
+          }
+          if (data.system) render(data);
+          setConvProgress("green", `Profile set to ${formatProfileLabel(chosen)} (session memory cleared)`);
+        } catch (_err) {
+          setConvProgress("red", "Failed to update interaction profile");
+        }
+      });
+    }
+
+    // Localhost-only temporary Boss Mode lease controls (credential never stored or logged)
+    if (dom.btnBossOpen && dom.bossAuthBar) {
+      dom.btnBossOpen.addEventListener("click", () => {
+        dom.bossAuthBar.hidden = !dom.bossAuthBar.hidden;
+        if (!dom.bossAuthBar.hidden && dom.bossTokenInput) {
+          dom.bossTokenInput.value = "";
+          dom.bossTokenInput.focus();
+        }
+      });
+    }
+
+    if (dom.btnBossCancel && dom.bossAuthBar) {
+      dom.btnBossCancel.addEventListener("click", () => {
+        if (dom.bossTokenInput) dom.bossTokenInput.value = "";
+        dom.bossAuthBar.hidden = true;
+      });
+    }
+
+    if (dom.bossAuthBar) {
+      dom.bossAuthBar.addEventListener("submit", async (evt) => {
+        evt.preventDefault();
+        const rawCred = dom.bossTokenInput ? dom.bossTokenInput.value : "";
+        const mins = dom.bossDurationSelect ? Number(dom.bossDurationSelect.value) : 15;
+        if (dom.bossTokenInput) dom.bossTokenInput.value = "";
+        if (!rawCred.trim()) {
+          setConvProgress("amber", "Enter dedicated owner credential to unlock Boss Mode");
+          return;
+        }
+        try {
+          const res = await fetch("/api/profile/boss/activate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ owner_token: rawCred, duration_minutes: mins }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            setConvProgress("red", data.error || `Boss Mode authorization failed (HTTP ${res.status})`);
+            return;
+          }
+          dom.bossAuthBar.hidden = true;
+          if (data.system) render(data);
+          setConvProgress("amber", `BOSS MODE active for this console session (${mins}m temporary lease)`);
+        } catch (_err) {
+          setConvProgress("red", "Network error during owner authentication");
+        }
+      });
+    }
+
+    if (dom.btnBossRevoke) {
+      dom.btnBossRevoke.addEventListener("click", async () => {
+        try {
+          const res = await fetch("/api/profile/boss/revoke", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            setConvProgress("red", data.error || `Revoke failed (HTTP ${res.status})`);
+            return;
+          }
+          if (data.system) render(data);
+          setConvProgress("green", "Boss Mode revoked — reverted to UNKNOWN and cleared Boss memory");
+        } catch (_err) {
+          setConvProgress("red", "Failed to revoke Boss Mode lease");
+        }
       });
     }
     dom.btnTelemetrySim.addEventListener("click", () => {

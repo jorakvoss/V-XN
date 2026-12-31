@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>VEX 3.2 // Astromech Diagnostics Console</title>
+  <title>VEX 3.3 // Astromech Diagnostics Console</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
 </head>
 <body data-active-tab="core" data-telemetry-mode="simulated">
@@ -42,7 +42,7 @@
               <button type="button" id="btn-telemetry-live" class="mode-sw-btn" title="Live local Raspberry Pi 5 telemetry and Vex Core state">LIVE</button>
             </div>
           </div>
-          <p class="brand-sub">DIAGNOSTICS &amp; TELEMETRY CONSOLE // V3.2</p>
+          <p class="brand-sub">DIAGNOSTICS &amp; TELEMETRY CONSOLE // V3.3</p>
         </div>
       </div>
 
@@ -423,11 +423,57 @@
                 <span class="accent-bar"></span>CONVERSATION
               </span>
               <div class="conv-hdr-meta">
+                <span id="conv-llm-pill" class="ds-badge ds-disabled" title="Optional local LLM provider status">LLM: OFF</span>
+                <span id="conv-profile-pill" class="ds-badge ds-live" title="Active interaction profile">UNKNOWN</span>
                 <span id="conv-voice-pill" class="ds-badge ds-disabled" title="Hey Vex voice ingress status">VOICE: OFF</span>
                 <span id="conv-vocalizer-pill" class="ds-badge ds-disabled" title="Echo Dot vocalizer availability">SPEECH: OFF</span>
                 <span id="conv-turn-count" class="panel-meta mono-val">0/10</span>
               </div>
             </header>
+
+            <!-- COMPACT AI DIAGNOSTICS & SESSION-SCOPED PROFILE BAR (VEX 3.3) -->
+            <div id="ai-diag-strip" class="ai-diag-strip" aria-label="Local AI and interaction profile diagnostics">
+              <div class="ai-diag-metrics">
+                <span class="ai-kv"><span class="meta-k">MDL</span> <span id="diag-llm-model" class="mono-val">NONE</span></span>
+                <span class="ai-kv"><span class="meta-k">LAT</span> <span id="diag-llm-latency" class="mono-val">--ms</span></span>
+                <span class="ai-kv"><span class="meta-k">OK</span> <span id="diag-llm-ok" class="mono-val">0</span></span>
+                <span class="ai-kv"><span class="meta-k">FB</span> <span id="diag-llm-fb" class="mono-val">0</span></span>
+                <span class="ai-kv"><span class="meta-k">BLK</span> <span id="diag-llm-blocks" class="mono-val">0</span></span>
+                <span class="ai-kv"><span class="meta-k">MEM</span> <span id="diag-mem-turns" class="mono-val">0/4</span></span>
+              </div>
+              <div class="ai-profile-controls">
+                <select id="profile-select" class="profile-select" aria-label="Family-safe interaction profile">
+                  <option value="UNKNOWN">UNKNOWN</option>
+                  <option value="FAMILY">FAMILY</option>
+                  <option value="JUNIOR_CREW">JUNIOR CREW</option>
+                  <option value="GUEST">GUEST</option>
+                </select>
+                <button type="button" id="btn-boss-open" class="btn-tiny btn-boss-trigger" title="Authenticate temporary localhost Boss Mode lease">BOSS</button>
+                <div id="boss-lease-bar" class="boss-lease-bar" hidden>
+                  <span id="boss-countdown" class="boss-countdown mono-val">BOSS 15:00</span>
+                  <button type="button" id="btn-boss-revoke" class="btn-tiny btn-red" title="Immediately revert to UNKNOWN and clear Boss memory">REVERT</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- INLINE OWNER AUTHENTICATION FORM FOR TEMPORARY BOSS LEASE (LOCALHOST ONLY, NEVER STORED) -->
+            <form id="boss-auth-bar" class="boss-auth-bar" autocomplete="off" hidden>
+              <input
+                id="boss-token-input"
+                class="boss-token-input"
+                type="password"
+                autocomplete="off"
+                placeholder="Owner credential (localhost only)..."
+                aria-label="Dedicated owner credential"
+              />
+              <select id="boss-duration-select" class="profile-select" aria-label="Boss lease duration">
+                <option value="15" selected>15m</option>
+                <option value="30">30m</option>
+                <option value="60">60m</option>
+              </select>
+              <button type="submit" id="btn-boss-unlock" class="btn-tiny btn-red">UNLOCK</button>
+              <button type="button" id="btn-boss-cancel" class="btn-tiny">CANCEL</button>
+            </form>
 
             <div id="conv-history" class="conv-history" role="log" aria-live="polite" aria-label="Vex conversation history">
               <div class="conv-empty">Ask Vex about CPU, temp, Pi-hole, house climate, lights, motion, or just spar.</div>

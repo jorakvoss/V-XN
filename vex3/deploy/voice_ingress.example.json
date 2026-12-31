@@ -1,5 +1,6 @@
 {
-  "_comment": "Opt-in VEX 3.2 Voice Ingress config. Copy to ~/.config/vex/voice_ingress.json (chmod 600). Disabled by default so vex-console.service stays strictly 127.0.0.1:5000. Preferred internal DNS hostname: vex.home.arpa (issue TLS cert with SAN DNS:vex.home.arpa). Restrict port 5001 at the Pi firewall strictly to your Home Assistant host IP while preserving SSH (e.g., sudo ufw allow OpenSSH && sudo ufw allow from <home-assistant-lan-ip> to any port 5001 proto tcp). NEVER commit real values.",
+  "_comment": "Opt-in VEX 3.2 / 3.3 Voice Ingress config. Copy to ~/.config/vex/voice_ingress.json (chmod 600). Disabled by default so vex-console.service stays strictly 127.0.0.1:5000. Preferred internal DNS hostname: vex.home.arpa (issue TLS cert with SAN DNS:vex.home.arpa). Restrict port 5001 at the Pi firewall strictly to your Home Assistant host IP while preserving SSH (e.g., sudo ufw allow OpenSSH && sudo ufw allow from <home-assistant-lan-ip> to any port 5001 proto tcp). NEVER commit real values.",
+  "_timeout_coordination_note": "Production default socket_timeout_seconds=5.0 pairs with LLM 3.2s and HA client 4.0s. If opting into the coordinated VEX 3.3 4B model preset, set socket_timeout_seconds=6.5 alongside LLM timeout_seconds=5.5 and HA vex_conversation Reconfigure timeout=7.5.",
   "enabled": false,
   "bind_host": "<pi-lan-ip>",
   "port": 5001,

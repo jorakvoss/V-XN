@@ -1,0 +1,21 @@
+{
+  "_comment": "VEX 3.3 optional local Ollama provider configuration (Phase 6B). Copy OUTSIDE Git to ~/.config/vex/llm.json (chmod 600). Disabled by default; requires the local loopback SSH tunnel (vex-ollama-tunnel.service). Prefer literal 127.0.0.1 over hostname 'localhost' to avoid blocking DNS lookups. Note: the SSH tunnel forwards the Ollama API port, not per-route authorization; VEX enforces /api/generate-only route restriction and local model allowlisting at the application layer.",
+  "_timeout_coordination_note": "Production defaults remain: LLM timeout_seconds=3.2, HA vex_conversation timeout=4.0, voice_ingress socket_timeout=5.0. Optional coordinated preset for slower warm qwen3:4b-instruct replies (opt-in across all three configs together): LLM timeout_seconds=5.5, voice_ingress socket_timeout=6.5, HA vex_conversation timeout=7.5.",
+  "enabled": false,
+  "provider": "ollama",
+  "endpoint": "http://127.0.0.1:11435",
+  "model": "qwen3:4b-instruct",
+  "allowed_models": [
+    "qwen3:4b-instruct",
+    "qwen3:1.7b"
+  ],
+  "num_ctx": 2048,
+  "num_predict": 96,
+  "temperature": 0.6,
+  "keep_alive": "10m",
+  "timeout_seconds": 3.2,
+  "max_concurrent": 1,
+  "max_prompt_chars": 320,
+  "max_response_bytes": 16384,
+  "max_reply_chars": 260
+}

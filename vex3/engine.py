@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from vex3.auth import OwnerAuthRateLimiter
 from vex3.conversation import (
     ConversationEngine,
     ConversationValidationError,
@@ -36,12 +37,19 @@ from vex3.conversation import (
     is_probable_acoustic_echo,
     sanitize_question,
 )
+from vex3.conversation_memory import ConversationMemoryStore
 from vex3.ha_reader import HomeAssistantReader
 from vex3.hardware import LiveHardwareReader
+from vex3.llm_provider import LLMProvider, OllamaLLMProvider
 from vex3.personality_bridge import (
     PersonalityBridge,
     derive_mood,
     sarcasm_tier,
+)
+from vex3.personality_profiles import (
+    DEFAULT_BOSS_TTL_SECONDS,
+    PROFILE_BOSS,
+    ProfileManager,
 )
 from vex3.state_bus import (
     CommandValidationError,
@@ -98,6 +106,11 @@ class VexConsoleEngine:
         hardware_reader: LiveHardwareReader | None = None,
         personality_bridge: PersonalityBridge | None = None,
         conversation_engine: ConversationEngine | None = None,
+        llm_provider: LLMProvider | None = None,
+        llm_config_path: str | Path | None = None,
+        profile_manager: ProfileManager | None = None,
+        memory_store: ConversationMemoryStore | None = None,
+        owner_auth_limiter: OwnerAuthRateLimiter | None = None,
         vocalizer: RestrictedVocalizer | None = None,
         vocalizer_config_path: str | Path | None = None,
         voice_ingress: VoiceIngressServer | None = None,
@@ -118,10 +131,35 @@ class VexConsoleEngine:
         self.ha_reader = ha_reader if ha_reader is not None else HomeAssistantReader(enabled=enable_ha)
         self.hardware_reader = hardware_reader if hardware_reader is not None else LiveHardwareReader()
         self.personality = personality_bridge if personality_bridge is not None else PersonalityBridge()
+        self.llm_provider = (
+            llm_provider
+            if llm_provider is not None
+            else OllamaLLMProvider(config_path=llm_config_path)
+        )
+        self.profile_manager = (
+            profile_manager
+            if profile_manager is not None
+            else ProfileManager(clock=self._clock)
+        )
+        self.memory_store = (
+            memory_store
+            if memory_store is not None
+            else ConversationMemoryStore(clock=self._clock)
+        )
+        self.owner_auth_limiter = (
+            owner_auth_limiter
+            if owner_auth_limiter is not None
+            else OwnerAuthRateLimiter(clock=self._clock)
+        )
         self.conversation = (
             conversation_engine
             if conversation_engine is not None
-            else ConversationEngine(personality_bridge=self.personality)
+            else ConversationEngine(
+                personality_bridge=self.personality,
+                llm_provider=self.llm_provider,
+                profile_manager=self.profile_manager,
+                memory_store=self.memory_store,
+            )
         )
         self.vocalizer = (
             vocalizer
@@ -508,14 +546,25 @@ class VexConsoleEngine:
 
         return fp_ack, speech, core_synced
 
+    def _build_llm_status_locked(self, prof_status: dict[str, Any]) -> dict[str, Any]:
+        """Return safe LLM diagnostic metadata including POLICY BLOCKED display state."""
+        st = dict(self.llm_provider.get_status())
+        if "display_state" not in st:
+            st["display_state"] = "READY" if st.get("enabled") else "OFF"
+        if st.get("enabled") and self.conversation.last_llm_policy_blocked and st.get("display_state") == "READY":
+            st["display_state"] = "POLICY BLOCKED"
+        st["policy_blocks"] = int(prof_status.get("policy_blocks", 0) or 0)
+        return st
+
     def _build_conversation_block_locked(
         self,
         *,
         core_status: str,
         core_conv: dict[str, Any] | None,
         simulated: bool,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
-        turns = self.conversation.get_transcript()
+        turns = self.conversation.get_transcript(session_id=session_id)
         enriched: list[dict[str, Any]] = []
         for t in turns:
             tid = t["turn_id"]
@@ -570,7 +619,15 @@ class VexConsoleEngine:
             "ingress": self.voice_ingress.get_status(),
         }
 
-    def _build_sim_snapshot_locked(self) -> dict[str, Any]:
+    def _build_sim_snapshot_locked(self, *, session_id: str | None = None) -> dict[str, Any]:
+        expired_sid = self.profile_manager.check_and_expire_boss()
+        if expired_sid:
+            self.memory_store.clear_profile(PROFILE_BOSS)
+            self.memory_store.clear_session(expired_sid)
+        prof_status = self.profile_manager.get_status(session_id=session_id)
+        mem_status = self.memory_store.get_status(
+            session_id=session_id, profile=prof_status["active_profile"]
+        )
         now = time.monotonic()
         uptime_secs = int(self._base_uptime_seconds + (now - self._start_time))
         ram_pct = round((self._sim_ram_used_gb / self._sim_ram_total_gb) * 100.0, 1)
@@ -730,16 +787,30 @@ class VexConsoleEngine:
                 "data_state": "SIMULATED",
             },
             "vocalizer": self.vocalizer.get_status(simulated=True, overnight_standby=False),
+            "llm": self._build_llm_status_locked(prof_status),
+            "interaction_profile": prof_status,
+            "conversation_memory": mem_status,
             "voice_input": self._build_voice_input_block_locked(
                 simulated=True, overnight_standby=False
             ),
             "conversation": self._build_conversation_block_locked(
-                core_status="SIMULATED", core_conv=None, simulated=True
+                core_status="SIMULATED",
+                core_conv=None,
+                simulated=True,
+                session_id=session_id,
             ),
             "events": merge_events(self._sim_events, limit=MAX_EVENTS),
         }
 
-    def _build_live_snapshot_locked(self) -> dict[str, Any]:
+    def _build_live_snapshot_locked(self, *, session_id: str | None = None) -> dict[str, Any]:
+        expired_sid = self.profile_manager.check_and_expire_boss()
+        if expired_sid:
+            self.memory_store.clear_profile(PROFILE_BOSS)
+            self.memory_store.clear_session(expired_sid)
+        prof_status = self.profile_manager.get_status(session_id=session_id)
+        mem_status = self.memory_store.get_status(
+            session_id=session_id, profile=prof_status["active_profile"]
+        )
         hw = self._latest_live_hw or self._sample_live_hw_locked()
         specs = hw["specs"]
         ha = self.ha_reader.read()
@@ -1011,6 +1082,9 @@ class VexConsoleEngine:
                 simulated=False,
                 overnight_standby=is_overnight_standby,
             ),
+            "llm": self._build_llm_status_locked(prof_status),
+            "interaction_profile": prof_status,
+            "conversation_memory": mem_status,
             "voice_input": self._build_voice_input_block_locked(
                 simulated=False,
                 overnight_standby=is_overnight_standby,
@@ -1019,18 +1093,19 @@ class VexConsoleEngine:
                 core_status=core_status,
                 core_conv=c_conv if isinstance(c_conv, dict) else None,
                 simulated=False,
+                session_id=session_id,
             ),
             "events": merged_events,
         }
 
     # ---------- Public Engine API ----------
 
-    def get_snapshot(self) -> dict[str, Any]:
+    def get_snapshot(self, *, session_id: str | None = None) -> dict[str, Any]:
         with self._lock:
             self._advance_locked()
             if self._mode == "live":
-                return self._build_live_snapshot_locked()
-            return self._build_sim_snapshot_locked()
+                return self._build_live_snapshot_locked(session_id=session_id)
+            return self._build_sim_snapshot_locked(session_id=session_id)
 
     def set_telemetry_mode(self, mode: str) -> dict[str, Any]:
         normalized = "live" if str(mode).strip().lower() == "live" else "simulated"
@@ -1281,6 +1356,7 @@ class VexConsoleEngine:
         source: str = "console_text",
         request_id: str | None = None,
         device_label: str | None = None,
+        session_id: str | None = None,
         wait_for_ack_s: float = 0.25,
     ) -> tuple[int, dict[str, Any]]:
         """Process a conversational question, sync faceplate if online, and optionally dispatch speech.
@@ -1305,7 +1381,7 @@ class VexConsoleEngine:
                     },
                 )
 
-        snap = self.get_snapshot()
+        snap = self.get_snapshot(session_id=session_id)
         # May raise ConversationValidationError (mapped to HTTP 400 by app.py)
         turn = self.conversation.ask(
             question,
@@ -1314,6 +1390,7 @@ class VexConsoleEngine:
             speak_requested=bool(speak),
             request_id=request_id,
             device_label=device_label,
+            session_id=session_id,
         )
 
         with self._lock:
@@ -1434,7 +1511,7 @@ class VexConsoleEngine:
                 oldest_key = next(iter(self._turn_meta))
                 del self._turn_meta[oldest_key]
 
-        fresh_snap = self.get_snapshot()
+        fresh_snap = self.get_snapshot(session_id=session_id)
         # Pull most up-to-date turn entry from snapshot (captures fast async vocalizer transitions)
         enriched_turn = None
         for t in reversed(fresh_snap["conversation"]["recent_turns"]):
@@ -1671,6 +1748,81 @@ class VexConsoleEngine:
         """Return safe current voice policy state (READY, OVERNIGHT_SILENT, SIMULATED_MUTED)."""
         snap = self.get_snapshot()
         return str(snap.get("voice_input", {}).get("policy_state", "READY"))
+
+    def set_interaction_profile(
+        self,
+        profile: str,
+        *,
+        authorized_owner: bool = False,
+        ttl_seconds: float = DEFAULT_BOSS_TTL_SECONDS,
+        source: str = "console_text",
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Deterministically set the interaction profile and clear affected conversation memory."""
+        status = self.profile_manager.set_profile(
+            profile,
+            authorized_owner=authorized_owner,
+            ttl_seconds=ttl_seconds,
+            source=source,
+            session_id=session_id,
+        )
+        # Never carry history across profile changes or Boss Mode transitions
+        if session_id:
+            self.memory_store.clear_session(session_id)
+        else:
+            self.memory_store.clear_all()
+        if status.get("active_profile") != PROFILE_BOSS:
+            self.memory_store.clear_profile(PROFILE_BOSS)
+        return status
+
+    def activate_boss_lease(
+        self,
+        *,
+        authorized_owner: bool,
+        ttl_seconds: float = DEFAULT_BOSS_TTL_SECONDS,
+        source: str = "console_text",
+        session_id: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Activate a temporary, session-scoped Boss Mode lease (RAM-only)."""
+        self.memory_store.clear_profile(PROFILE_BOSS)
+        if session_id:
+            self.memory_store.clear_session(session_id)
+        boss_sid, status = self.profile_manager.activate_boss_lease(
+            authorized_owner=authorized_owner,
+            ttl_seconds=ttl_seconds,
+            source=source,
+            session_id=session_id,
+        )
+        self.memory_store.clear_session(boss_sid)
+        return boss_sid, status
+
+    def revoke_boss_lease(
+        self,
+        *,
+        session_id: str | None = None,
+        authorized_owner: bool = False,
+    ) -> dict[str, Any]:
+        """Immediately revoke an active Boss lease, wipe Boss memory, and revert to UNKNOWN."""
+        revoked_sid, status = self.profile_manager.revoke_boss_lease(
+            session_id=session_id,
+            authorized_owner=authorized_owner,
+        )
+        self.memory_store.clear_profile(PROFILE_BOSS)
+        if revoked_sid:
+            self.memory_store.clear_session(revoked_sid)
+        if session_id:
+            self.memory_store.clear_session(session_id)
+        return status
+
+    def reset_interaction_profile(self, *, session_id: str | None = None) -> dict[str, Any]:
+        """Revert interaction profile to UNKNOWN (family-safe default) and clear session memory."""
+        status = self.profile_manager.reset_to_default(session_id=session_id)
+        self.memory_store.clear_profile(PROFILE_BOSS)
+        if session_id:
+            self.memory_store.clear_session(session_id)
+        else:
+            self.memory_store.clear_all()
+        return status
 
     def shutdown(self) -> None:
         """Stop optional voice ingress listener and background vocalizer worker cleanly."""

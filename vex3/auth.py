@@ -24,13 +24,21 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import os
+import threading
+import time
+from collections import deque
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
 from urllib.parse import urlparse
 
 
 DEFAULT_TOKEN_FILE = Path.home() / ".config" / "vex" / "command_token"
+DEFAULT_OWNER_TOKEN_FILE = Path.home() / ".config" / "vex" / "owner_token"
 LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+
+DEFAULT_OWNER_AUTH_MAX_FAILURES = 5
+DEFAULT_OWNER_AUTH_WINDOW_SECONDS = 300.0
+DEFAULT_OWNER_AUTH_LOCKOUT_SECONDS = 300.0
 
 
 def is_loopback_address(remote_addr: str | None) -> bool:
@@ -204,3 +212,178 @@ def authorize_command_request(
         return False, "Command token required for non-loopback requests"
 
     return False, "Command endpoints restricted to loopback by default"
+
+
+# ---------- VEX 3.3 Dedicated Owner Authentication (Separate from Command Token) ----------
+
+
+def load_owner_token(
+    env: Mapping[str, str] | None = None,
+    token_file: Path | None = None,
+) -> str | None:
+    """Load dedicated owner credential from outside Git (separate from command_token).
+
+    Checks `VEX_OWNER_TOKEN`, then `VEX_OWNER_TOKEN_FILE`, then `~/.config/vex/owner_token`.
+    Never falls back to `VEX_COMMAND_TOKEN` or `command_token`.
+    """
+    source_env = os.environ if env is None else env
+    env_token = source_env.get("VEX_OWNER_TOKEN", "").strip()
+    if env_token:
+        return env_token
+
+    if token_file is not None:
+        path = Path(token_file).expanduser()
+    else:
+        env_path = source_env.get("VEX_OWNER_TOKEN_FILE", "").strip()
+        path = Path(env_path).expanduser() if env_path else DEFAULT_OWNER_TOKEN_FILE
+
+    try:
+        if path.is_file():
+            file_token = path.read_text(encoding="utf-8").strip()
+            if file_token:
+                return file_token
+    except OSError:
+        pass
+    return None
+
+
+def extract_presented_owner_token(
+    headers: Mapping[str, str],
+    *,
+    body_token: str | None = None,
+) -> str | None:
+    """Extract dedicated owner credential from header (`X-Vex-Owner-Token`) or POST JSON body.
+
+    Never reads credentials from URL query parameters.
+    """
+    lower_headers = {k.lower(): v for k, v in headers.items()}
+    direct = lower_headers.get("x-vex-owner-token", "").strip()
+    if direct:
+        return direct
+    if isinstance(body_token, str):
+        cleaned = body_token.strip()
+        if cleaned:
+            return cleaned
+    return None
+
+
+class OwnerAuthRateLimiter:
+    """Bounded, RAM-only rate limiter for failed owner authentication attempts."""
+
+    def __init__(
+        self,
+        *,
+        max_failures: int = DEFAULT_OWNER_AUTH_MAX_FAILURES,
+        window_seconds: float = DEFAULT_OWNER_AUTH_WINDOW_SECONDS,
+        lockout_seconds: float = DEFAULT_OWNER_AUTH_LOCKOUT_SECONDS,
+        max_clients: int = 32,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._max_failures = max(1, int(max_failures))
+        self._window_seconds = max(10.0, float(window_seconds))
+        self._lockout_seconds = max(10.0, float(lockout_seconds))
+        self._max_clients = max(4, int(max_clients))
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._failures: dict[str, deque[float]] = {}
+        self._locked_until: dict[str, float] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        expired_locks = [k for k, until in self._locked_until.items() if now >= until]
+        for k in expired_locks:
+            del self._locked_until[k]
+        cutoff = now - self._window_seconds
+        empty_keys = []
+        for k, dq in self._failures.items():
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            if not dq:
+                empty_keys.append(k)
+        for k in empty_keys:
+            del self._failures[k]
+        while len(self._failures) > self._max_clients:
+            oldest = next(iter(self._failures))
+            del self._failures[oldest]
+
+    def check_locked(self, client_key: str) -> tuple[bool, float]:
+        now = self._clock()
+        with self._lock:
+            self._prune_locked(now)
+            until = self._locked_until.get(client_key, 0.0)
+            if now < until:
+                return True, round(until - now, 1)
+            return False, 0.0
+
+    def record_failure(self, client_key: str) -> int:
+        now = self._clock()
+        with self._lock:
+            self._prune_locked(now)
+            dq = self._failures.setdefault(client_key, deque(maxlen=self._max_failures + 2))
+            dq.append(now)
+            count = len(dq)
+            if count >= self._max_failures:
+                self._locked_until[client_key] = now + self._lockout_seconds
+            return count
+
+    def record_success(self, client_key: str) -> None:
+        with self._lock:
+            self._failures.pop(client_key, None)
+            self._locked_until.pop(client_key, None)
+
+
+def authorize_owner_request(
+    remote_addr: str | None,
+    headers: Mapping[str, str],
+    *,
+    request_host: str | None = None,
+    body_token: str | None = None,
+    env: Mapping[str, str] | None = None,
+    token_file: Path | None = None,
+    rate_limiter: OwnerAuthRateLimiter | None = None,
+) -> tuple[bool, int, str]:
+    """Authorize an owner-only localhost action (e.g. Boss Mode lease activation).
+
+    Security guarantees:
+    - Enforces CSRF / browser-origin validation first.
+    - Strictly localhost-only (`is_loopback_address(remote_addr)`).
+    - Localhost access alone NEVER authorizes owner escalation.
+    - Requires the dedicated owner credential (separate from `command_token`).
+    - Rate-limits failed authentication attempts.
+    - Never reveals the configured credential in error messages.
+
+    Returns `(allowed, http_status_code, reason)`.
+    """
+    origin_ok, origin_reason = validate_browser_origin(headers, request_host=request_host)
+    if not origin_ok:
+        return False, 403, origin_reason
+
+    if not is_loopback_address(remote_addr):
+        return False, 403, "Owner profile escalation is restricted to localhost console sessions"
+
+    client_key = str(remote_addr or "loopback").strip()
+    if rate_limiter is not None:
+        locked, retry_after = rate_limiter.check_locked(client_key)
+        if locked:
+            return (
+                False,
+                429,
+                f"Too many failed owner authentication attempts; retry in {int(retry_after)}s",
+            )
+
+    configured_owner_token = load_owner_token(env=env, token_file=token_file)
+    if not configured_owner_token:
+        return (
+            False,
+            503,
+            "Dedicated owner credential is not configured (~/.config/vex/owner_token)",
+        )
+
+    presented = extract_presented_owner_token(headers, body_token=body_token)
+    if not presented or not hmac.compare_digest(configured_owner_token, presented):
+        if rate_limiter is not None:
+            rate_limiter.record_failure(client_key)
+        return False, 401, "Invalid or missing owner credential"
+
+    if rate_limiter is not None:
+        rate_limiter.record_success(client_key)
+    return True, 200, "Owner authorized"

@@ -1,6 +1,6 @@
-# VEX 3.2 Core Runtime — Native 480x320 SPI Faceplate, Touch & ESP32 Motion Owner
+# VEX 3.3 Core Runtime — Native 480x320 SPI Faceplate, Touch & ESP32 Motion Owner
 # Target: Raspberry Pi 5 (4GB RAM), Debian 13 (Trixie)
-# Side-by-side install in /home/pi/V-XN-3.2 (preserves production /home/pi/V-XN-3.1).
+# Side-by-side install in /home/pi/V-XN-3.3 (preserves production /home/pi/V-XN-3.2 and earlier V-XN-3.1).
 #
 # Sole hardware owner of:
 #   - /dev/fb1 (480x320 SPI astromech faceplate)
@@ -11,7 +11,7 @@
 # Install to /etc/systemd/system/vex-core.service and replace `pi` / paths as needed.
 
 [Unit]
-Description=VEX 3.2 Core Runtime (SPI Faceplate, Touch & Serial Motion)
+Description=VEX 3.3 Core Runtime (SPI Faceplate, Touch & Serial Motion)
 After=local-fs.target systemd-udev-settle.service
 Wants=systemd-udev-settle.service
 
@@ -20,14 +20,14 @@ Type=simple
 User=pi
 Group=pi
 SupplementaryGroups=dialout input video
-WorkingDirectory=/home/pi/V-XN-3.2
+WorkingDirectory=/home/pi/V-XN-3.3
 Environment="PYTHONUNBUFFERED=1"
 Environment="VEX_STATE_DIR=/run/vex"
 RuntimeDirectory=vex
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 UMask=0027
-ExecStart=/usr/bin/python3 /home/pi/V-XN-3.2/vex2/vex2.py
+ExecStart=/usr/bin/python3 /home/pi/V-XN-3.3/vex2/vex2.py
 Restart=on-failure
 RestartSec=3
 StartLimitBurst=5
